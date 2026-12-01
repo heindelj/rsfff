@@ -203,6 +203,15 @@ exact d, d_x, K4, G of a pair from the species files with one Fock build and one
 `exchange_terms.py` splits d_x into its pieces and evaluates the one-centre form and cmm's site potential against
 it. Results: `kernels_exchange_note.md`.
 
+`slater_orbitals.py` fits the site functions and the target images to Slater-type orbitals and gives their two-centre
+overlap and kinetic integrals in closed form; `site_drive.py ... --slater 6` builds the exchange drive from site
+quantities only and reports each reduction; `g_closure.py` tests the on-site G closure. Results:
+`slater_integrals_note.md`.
+
+`g_split.py` splits the on-site G into its static and response-kernel parts; `g_first_order.py ... --slater 6` gives the
+first-order closure of the static part from site quantities; `second_order_density.py` fits the second-order
+densities of the mode pairs for its electrostatic piece. Results: `g_closure_note.md`.
+
 Two definitions changed with this step. The ECP operator of a fragment is no longer counted with its
 electrostatic potential (`electrostatic`, `d_es`, `V_es_site`); it goes with the exchange terms (`V_ecp_site`), so
 that `electrostatic` is the label's `cls_elec` for the ECP ions too. A `[[fragment]]` may carry its own `modes`
@@ -226,3 +235,10 @@ Separate modules, Hartree-Fock only, not yet driven by the TOML config:
 
 New probe kinds in `hierarchy.py`, usable in `[site] probes` and `[modes] probes`: `coulomb` (1/r), `ifield`
 (x/r^3, ...), `igradient` (Q_2m/r^5): the potentials of sources inside the atom. See `radicals_note.pdf`.
+
+## Closed-form level 4 on the stored pairs (2026-11-30)
+
+- `m4f.py species_dir fits_dir runs/pairs/*.npz --out runs/m4f_closed`: level 4 from species files, shell fits and Slater integrals; writes exact, model and residual d_x and G per geometry.
+- `m4f_summary.py runs/m4f_closed > table.md`: table of errors.
+- `slater_kernels.radial_pair` caches compiled radial functions in `kernel_cache.sqlite` (or `$SLATER_KERNEL_CACHE`).
+- Note: `m4f_note.md`.

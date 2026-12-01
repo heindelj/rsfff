@@ -24,9 +24,13 @@ so  T_ab = P_a(grad_A) P_b(grad_B) J[g_a, g_b](R_B - R_A),  d_es = -P_a(grad_A) 
     python slater_kernels.py shell_fits/shells.json --check shell_fits/check_pairs.json
 """
 import functools
+import hashlib
 import itertools
 import json
 import math
+import os
+import pickle
+import sqlite3
 import sys
 from fractions import Fraction
 
@@ -83,10 +87,14 @@ def _inv_power_series(c0, q, n):
     return [mp.binomial(-q, i) * c0 ** (-q - i) for i in range(n)] if q else [mp.mpf(1)] + [mp.mpf(0)] * (n - 1)
 
 
-def _pole_terms(num, alpha, p, others):
-    """Laurent coefficients C_m (m = 1..p) at s = -alpha of num(s) / (s (s + alpha)^p prod (s + beta)^q)."""
+def _pole_terms(num, alpha, p, others, coulomb=True):
+    """Laurent coefficients C_m (m = 1..p) at s = -alpha of num(s) / (s (s + alpha)^p prod (s + beta)^q); without the
+    factor 1/s for coulomb = False (overlap), and then divided by 4 pi."""
     ser = _shift(num, -alpha)
-    ser = _pmul(ser, _inv_power_series(-alpha, 1, p), p)
+    if coulomb:
+        ser = _pmul(ser, _inv_power_series(-alpha, 1, p), p)
+    else:
+        ser = [c / (4 * mp.pi) for c in (ser + [mp.mpf(0)] * p)[:p]]
     for beta, q in others:
         ser = _pmul(ser, _inv_power_series(beta - alpha, q, p), p)
     return {m: ser[p - m] for m in range(1, p + 1)}
@@ -101,12 +109,12 @@ def _exp_poly(a, C):
     return out
 
 
-def _term_kernel(ka, a, kb, b):
-    return _term_kernel_cached(ka, None if a is None else float(a), kb, None if b is None else float(b), MERGE)
+def _term_kernel(ka, a, kb, b, coulomb=True):
+    return _term_kernel_cached(ka, None if a is None else float(a), kb, None if b is None else float(b), MERGE, coulomb)
 
 
 @functools.lru_cache(maxsize=None)
-def _term_kernel_cached(ka, a, kb, b, merge):
+def _term_kernel_cached(ka, a, kb, b, merge, coulomb=True):
     """J between unit-charge terms (k = None: point charge). Returns [(exponent, {j: coef})]; the 1/R term is implied
     (coefficient 1) and carried by the caller."""
     a = mp.mpf(a) if ka is not None else None
@@ -116,10 +124,10 @@ def _term_kernel_cached(ka, a, kb, b, merge):
     if ka is None or kb is None:
         k, e = (kb, b) if ka is None else (ka, a)
         num, p = _formfactor(k, e)
-        return [(e, _exp_poly(e, _pole_terms(num, e * e, p, [])))]
+        return [(e, _exp_poly(e, _pole_terms(num, e * e, p, [], coulomb)))]
     if a == b:
         (n1, p), (n2, q) = _formfactor(ka, a), _formfactor(kb, b)
-        return [(a, _exp_poly(a, _pole_terms(_pmul(n1, n2), a * a, p + q, [])))]
+        return [(a, _exp_poly(a, _pole_terms(_pmul(n1, n2), a * a, p + q, [], coulomb)))]
     if abs(a - b) < merge * max(a, b):                   # re-expand the b term at exponent a
         out = {}
         d = a - b
@@ -128,13 +136,13 @@ def _term_kernel_cached(ka, a, kb, b, merge):
             if abs(w) < mp.mpf(10) ** -22:
                 break
             (n1, p), (n2, q) = _formfactor(ka, a), _formfactor(kb + j, a)
-            for jj, c in _exp_poly(a, _pole_terms(_pmul(n1, n2), a * a, p + q, [])).items():
+            for jj, c in _exp_poly(a, _pole_terms(_pmul(n1, n2), a * a, p + q, [], coulomb)).items():
                 out[jj] = out.get(jj, mp.mpf(0)) + w * c
         return [(a, out)]
     (n1, p), (n2, q) = _formfactor(ka, a), _formfactor(kb, b)
     num = _pmul(n1, n2)
-    return [(a, _exp_poly(a, _pole_terms(num, a * a, p, [(b * b, q)]))),
-            (b, _exp_poly(b, _pole_terms(num, b * b, q, [(a * a, p)])))]
+    return [(a, _exp_poly(a, _pole_terms(num, a * a, p, [(b * b, q)], coulomb))),
+            (b, _exp_poly(b, _pole_terms(num, b * b, q, [(a * a, p)], coulomb)))]
 
 
 class Radial:
@@ -193,12 +201,40 @@ def parent_terms(parent):
     return [(w, k, sh["b"]) for sh in parent for k, w in enumerate(sh["w"]) if w != 0.0]
 
 
-def radial_pair(A, B):
+CACHE = os.environ.get("SLATER_KERNEL_CACHE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernel_cache.sqlite"))
+_DB = None
+
+
+def _db():
+    global _DB
+    if _DB is None:
+        _DB = sqlite3.connect(CACHE, timeout=120)
+        _DB.execute("create table if not exists radial (key text primary key, value blob)")
+        _DB.commit()
+    return _DB
+
+
+def radial_pair(A, B, coulomb=True, cache=True):
     """Radial Coulomb function between two spherical objects, each a list of (weight, k, b); k = None is a point
-    charge of that weight."""
+    charge of that weight. coulomb = False: their overlap integral int g_a(r) g_b(r - R) instead.
+    The compiled coefficients are kept in a sqlite file (CACHE) under a hash of the two term lists."""
+    key = None
+    if cache:
+        text = repr(([(float(w).hex(), k, None if b is None else float(b).hex()) for w, k, b in A],
+                     [(float(w).hex(), k, None if b is None else float(b).hex()) for w, k, b in B], coulomb, MERGE, NTAYLOR, NMAX))
+        key = hashlib.sha1(text.encode()).hexdigest()
+        row = _db().execute("select value from radial where key = ?", (key,)).fetchone()
+        if row is not None:
+            out = Radial()
+            out._num = pickle.loads(row[0])
+            return out
     out = Radial()
     for (wa, ka, a), (wb, kb, b) in itertools.product(A, B):
-        out.add(wa * wb, _term_kernel(ka, a, kb, b))
+        out.add(wa * wb, _term_kernel(ka, a, kb, b, coulomb), with_coulomb=coulomb)
+    if cache:
+        out._compile()
+        _db().execute("insert or replace into radial values (?, ?)", (key, pickle.dumps(out._num)))
+        _db().commit()
     return out
 
 
@@ -253,7 +289,7 @@ def _lin(*terms):
 _XX, _YY, _ZZ = _pmulp(X, X), _pmulp(Y, Y), _pmulp(Z, Z)
 # the probe polynomials of hierarchy.multipole_functions (r^L C_Lm), as polynomials in the gradient
 SOLID = {
-    "x": X, "y": Y, "z": Z, "r2x": X, "r2y": Y, "r2z": Z, "r2": {(0, 0, 0): 1},
+    "x": X, "y": Y, "z": Z, "r2x": X, "r2y": Y, "r2z": Z, "r2": {(0, 0, 0): 1}, "1": {(0, 0, 0): 1},
     "q20": _lin((1.0, _ZZ), (-0.5, _XX), (-0.5, _YY)), "q21c": _lin((s3, _pmulp(X, Z))), "q21s": _lin((s3, _pmulp(Y, Z))),
     "q22c": _lin((0.5 * s3, _XX), (-0.5 * s3, _YY)), "q22s": _lin((s3, _pmulp(X, Y))),
     "q30": _lin((1.0, _pmulp(Z, _ZZ)), (-1.5, _pmulp(Z, _XX)), (-1.5, _pmulp(Z, _YY))),
@@ -264,6 +300,8 @@ SOLID = {
     "q33c": _lin((math.sqrt(5 / 8), _pmulp(X, _XX)), (-3 * math.sqrt(5 / 8), _pmulp(X, _YY))),
     "q33s": _lin((3 * math.sqrt(5 / 8), _pmulp(Y, _XX)), (-math.sqrt(5 / 8), _pmulp(Y, _YY))),
 }
+LAPLACIAN = {(2, 0, 0): 1.0, (0, 2, 0): 1.0, (0, 0, 2): 1.0}
+HARMONICS = {0: ["1"], 1: ["x", "y", "z"], 2: ["q20", "q21c", "q21s", "q22c", "q22s"]}      # r^l C_lm, order of the fits
 PREFACTOR = {"dipole": -1.0, "r2dipole": -1.0, "breathing": 1.0, "quadrupole": 1.0 / 3.0, "octupole": -1.0 / 15.0}
 RANK = {"dipole": 1, "r2dipole": 1, "breathing": 0, "quadrupole": 2, "octupole": 3}
 
