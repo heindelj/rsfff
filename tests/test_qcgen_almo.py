@@ -173,3 +173,123 @@ def test_hartree_long_range_limit_is_classical_induction():
         alpha = -(e[0] + e[1] - 2 * e0) / F ** 2
         e_cls -= 0.5 * alpha / R ** 4
     assert t["pol_elec"] == pytest.approx(e_cls * KJ, rel=0.15)
+
+
+# ---------------------------------------------------------------------------
+# Pauli-Fierz cavity (QED-HF / QED-KS with explicit dipole self-energy)
+# ---------------------------------------------------------------------------
+from rsfff.qcgen.almo import PauliFierz
+
+CAV = dict(lambdas=[0.05], polvecs=[[0.3, 0.2, 1.0]])
+
+
+def hydroxide_water(shift=(0.0, 0.0, 0.0)):
+    s = np.asarray(shift)
+    return [Fragment(["O", "H"], np.array([[0, 0, 0.0], [0.0, 0.3, -0.92]]) + s, charge=-1),
+            Fragment(["O", "H", "H"], np.array([[0, 0, 2.6], [0, 0.05, 1.62], [0.0, 0.75, 3.1]]) + s, charge=0)]
+
+
+def test_dse_is_the_dipole_variance_and_its_fock_matrix_the_gradient():
+    import scipy.linalg as sla
+    from rsfff.qcgen.almo import _System
+    from rsfff.qcgen.backend import make_mol
+    mol = make_mol(["O", "H"], [[1.0, -2.0, 3.0], [1.0, -1.7, 2.08]], charge=-1, basis=BASIS)
+    no = mol.nelectron // 2
+    C = _System(mol, "hf").scf().mo_coeff                      # vacuum orbitals: not stationary in the cavity
+    D = 2 * C[:, :no] @ C[:, :no].T
+    rng = np.random.default_rng(0)
+    K = np.zeros((mol.nao, mol.nao))
+    K[no:, :no] = rng.standard_normal((mol.nao - no, no))
+    K = K - K.T
+    vals = []
+    for gauge in ("electronic", "nuclear", "origin"):
+        cav = PauliFierz([0.05, 0.03], [[0.3, 0.2, 1.0], [1.0, 0.0, 0.0]], gauge=gauge)
+        op = cav.build(mol)
+        e, F = op.energy_fock(D)
+        vals.append(e)
+
+        def E(t):
+            c = (C @ sla.expm(t * K))[:, :no]
+            return op.energy(2 * c @ c.T)
+        fd = (E(1e-4) - E(-1e-4)) / 2e-4
+        assert 4 * np.sum((C.T @ F @ C)[no:, :no] * K[no:, :no]) == pytest.approx(fd, rel=1e-6)
+    assert np.ptp(vals) < 1e-10                                 # the energy does not know the gauge
+    # 1/2 sum_k [ <(l.r)^2> - sum_ij |<i|l.r|j>|^2 ] over the occupied spin orbitals
+    L = PauliFierz([0.05, 0.03], [[0.3, 0.2, 1.0], [1.0, 0.0, 0.0]]).vectors()
+    r = mol.intor("int1e_r", comp=3)
+    rr = mol.intor("int1e_rr", comp=9).reshape(3, 3, mol.nao, mol.nao)
+    var = 0.0
+    for l in L:
+        x = C[:, :no].T @ np.einsum("x,xij->ij", l, r) @ C[:, :no]
+        x2 = C[:, :no].T @ np.einsum("x,y,xyij->ij", l, l, rr) @ C[:, :no]
+        var += 2 * np.trace(x2) - 2 * np.sum(x ** 2)
+    assert vals[0] == pytest.approx(0.5 * var, abs=1e-12)
+
+
+@pytest.fixture(scope="module")
+def cav():
+    return almo_eda(nacl(), xc="hf", basis=BASIS, cavity=PauliFierz(**CAV), pol_model="almo")
+
+
+def test_cavity_chain_closes_and_is_variational(cav):
+    t, e = cav["terms"], cav["energies"]
+    assert (e["full"] - sum(e["fragments"])) * KJ == pytest.approx(t["int"], abs=1e-9)
+    assert e["frz"] > e["scfmi"] > e["full"]
+    assert t["int_dse"] == pytest.approx(t["frz_dse"] + t["pol_dse"] + t["ct_dse"], abs=1e-12)
+    assert (e["dse"]["full"] - sum(e["dse"]["fragments"])) * KJ == pytest.approx(t["int_dse"], abs=1e-9)
+    assert all(x > 0 for x in e["dse"]["fragments"])           # a variance
+    assert cav["info"]["scfmi_gmax"] < 2e-5
+
+
+def test_cavity_vanishes_with_the_coupling(cav):
+    v = almo_eda(nacl(), xc="hf", basis=BASIS, pol_model="almo")
+    z = almo_eda(nacl(), xc="hf", basis=BASIS, pol_model="almo", cavity=PauliFierz([0.0], [[0, 0, 1.0]]))
+    for k in ("frz", "pol", "ct", "int"):
+        assert z["terms"][k] == pytest.approx(v["terms"][k], abs=1e-6)
+        assert abs(cav["terms"][k] - v["terms"][k]) > 1e-3
+
+
+@pytest.mark.parametrize("pol_model", ["almo", "ferf"])
+def test_cavity_terms_are_translation_invariant_for_ions(pol_model):
+    kw = dict(xc="hf", basis=BASIS, with_ct=False, pol_model=pol_model, cavity=PauliFierz(**CAV))
+    a = almo_eda(nacl(), **kw)
+    b = almo_eda(nacl(shift=(3.0, -2.0, 5.0)), **kw)
+    for k in ("cls_elec", "mod_pauli", "frz", "pol", "frz_dse", "pol_dse"):
+        assert a["terms"][k] == pytest.approx(b["terms"][k], abs=1e-4)
+    # the absolute energies too: the dipole variance does not see the origin, whatever the charge
+    assert a["energies"]["fragments"] == pytest.approx(b["energies"]["fragments"], abs=1e-8)
+
+
+def test_cavity_interaction_is_short_ranged():
+    far = almo_eda(nacl(R=12.0), xc="hf", basis=BASIS, with_ct=False, pol_model="almo", cavity=PauliFierz(**CAV))
+    t = far["terms"]
+    assert abs(t["frz_dse"]) < 1e-4 and abs(t["pol_dse"]) < 1e-2 and abs(t["mod_pauli"]) < 1e-4
+    assert t["frz"] == pytest.approx(t["cls_elec"], abs=1e-4)
+
+
+def test_ferf_gauge_in_a_cavity():
+    """Molecular ion far from the origin: the coupled FERF polarization does not depend on the gauge of the
+    self-energy's Fock matrix, the uncoupled one is translation-invariant only in the electronic gauge."""
+    kw = dict(xc="hf", basis=BASIS, with_ct=False, frozen_decomp="classical", pol_model="ferf", ferf_orders="D")
+    far = (10.0, -7.0, 12.0)
+    pol = lambda geom, gauge, coupled: almo_eda(
+        geom, cavity=PauliFierz([0.08], [[0.3, 0.2, 1.0]], gauge=gauge), ferf_coupled=coupled, **kw)["terms"]["pol"]
+    ue0, ue1 = pol(hydroxide_water(), "electronic", False), pol(hydroxide_water(far), "electronic", False)
+    assert ue0 == pytest.approx(ue1, abs=1e-4)
+    assert abs(pol(hydroxide_water(far), "nuclear", False) - ue1) > 1e-2
+    ce, cn = pol(hydroxide_water(far), "electronic", True), pol(hydroxide_water(far), "nuclear", True)
+    assert ce == pytest.approx(cn, abs=1e-3)
+    assert ce < ue1 < 0
+
+
+def test_cavity_with_dft_orthogonal_decomposition_and_continuum():
+    c = PauliFierz([0.08], [[0.3, 0.2, 1.0]])
+    o = almo_eda(hydroxide_water(), xc="pbe0", basis=BASIS, cavity=c, hartree=True)
+    t, e = o["terms"], o["energies"]
+    assert e["frz"] > e["scfmi"] > e["full"] and o["info"]["ortho"]["gmax"] < 1e-5
+    assert t["frz"] == pytest.approx(t["cls_elec"] + t["disp"] + t["mod_pauli"], abs=1e-9)
+    assert t["pol"] == pytest.approx(t["pol_elec"] + t["pol_exch"], abs=1e-9)
+    s = almo_eda(hydroxide_water(), xc="pbe0", basis=BASIS, cavity=c, pol_model="almo", frozen_decomp="classical",
+                 pcm=Continuum(eps=20.0, lebedev_order=17))
+    assert s["energies"]["frz"] > s["energies"]["scfmi"] > s["energies"]["full"]
+    assert (s["energies"]["full"] - sum(s["energies"]["fragments"])) * KJ == pytest.approx(s["terms"]["int"], abs=1e-9)

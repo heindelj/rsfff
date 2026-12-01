@@ -1,0 +1,40 @@
+# Water dimer, Hartree-Fock reference: molecular fragments with charge flow
+[system]
+atoms = """
+O  -1.551007  -0.114520   0.000000
+H  -1.934259   0.762503   0.000000
+H  -0.599677   0.040712   0.000000
+O   1.350625   0.111469   0.000000
+H   1.680398  -0.373741  -0.758561
+H   1.680398  -0.373741   0.758561
+"""
+
+[method]
+xc = "hf"
+basis = "def2-tzvpd"
+
+[[fragment]]
+atoms = [0, 1, 2]
+charge = 0
+
+[[fragment]]
+atoms = [3, 4, 5]
+charge = 0
+
+[site]
+response = "natural"
+probes = ["charge", "dipole", "quadrupole", "breathing"]
+acceptor = "valence_virtual"              # the antibonding valence orbitals: own charge flow and frontier CT
+partition = "hirshfeld"
+[site.radial]
+default = { s = 1, p = 1, d = 1 }
+H = { s = 1, p = 1 }
+
+[modes]
+probes = ["charge", "dipole", "quadrupole", "breathing"]
+
+[levels]
+counterpoise = true
+
+[output]
+prefix = "runs/water_dimer_hf"

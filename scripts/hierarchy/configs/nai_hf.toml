@@ -1,0 +1,19 @@
+# I- ... Na+ at 3.2 A, Hartree-Fock; iodine with the def2 effective core potential
+[system]
+atoms = "I 0 0 0; Na 0 0 3.2"
+
+[method]
+xc = "hf"
+basis = "def2-tzvpd"
+ecp = "def2-tzvpd"
+
+[[fragment]]
+atoms = [0]
+charge = -1
+
+[[fragment]]
+atoms = [1]
+charge = 1
+
+[output]
+prefix = "runs/nai_hf"

@@ -1,0 +1,31 @@
+# Cl- ... Na+ at 2.9 A, Hartree-Fock reference
+[system]
+atoms = """
+Cl 0.0 0.0 0.0
+Na 0.0 0.0 2.9
+"""
+
+[method]
+xc = "wb97m-v"
+density_fit = false                       # true is faster; with the default auxiliary basis it changed E_frz by 1.7 kJ/mol here
+basis = "def2-tzvpd"
+
+[[fragment]]
+atoms = [0]
+charge = -1
+
+[[fragment]]
+atoms = [1]
+charge = 1
+
+[site]
+response = "natural"                      # response shells from the probe response of the free fragment
+probes = ["dipole", "quadrupole", "breathing"]
+[site.radial]
+default = { s = 1, p = 1, d = 1 }         # one s', p', d' shell per atom: nine response functions
+
+[modes]
+probes = ["dipole", "quadrupole", "breathing"]
+
+[output]
+prefix = "runs/nacl_wb97mv"

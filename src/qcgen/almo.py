@@ -47,6 +47,21 @@ QM/FF consistency tests.
 Grids: by default every fragment is evaluated on the supermolecule's DFT grids (``shared_grid=True``), so grid
 errors cancel in the differences; the fragment SCFs still use their own cavity and basis.
 
+Cavity: a :class:`PauliFierz` cavity (modes lambda_k e_k, au) adds the dipole self-energy of the Pauli-Fierz
+Hamiltonian in the coherent-state basis with the photon vacuum (QED-HF / QED-KS with explicit DSE),
+
+    E_DSE[D] = 1/2 sum_k < (lambda_k . (d - <d>))^2 > = sum_k [ tr(D q_k) - 1/4 tr(D d_k D d_k) ],
+    d_k = lambda_k e_k . r,   q_k = 1/2 (lambda_k e_k . r)^2,
+
+to the functional of *every* state: the Coulomb-like part of the two-body term cancels -<d>^2 exactly, so E_DSE is
+a functional of the one-particle density matrix alone (a one-body quadrupole term and an exchange-like term), it is
+origin-invariant for charged systems too, and it is additive over non-overlapping fragments. The fragments are
+therefore each converged alone in the cavity (at their place in the laboratory frame, which fixes their
+orientation to the polarization), the frozen / SCF-MI / full states are the same chain of constrained minima, and
+every term vanishes at infinite separation. The photon displacement is the optimal one of each state (it follows
+<d>), so there is no photon variable to localize. ``terms`` gains the bookkeeping split ``*_dse`` (the change of
+E_DSE itself between the states; the rest of each term is the electronic energy's response to the cavity).
+
 Units: Hartree inside, kJ/mol in ``terms``; coordinates in Angstrom on input, bohr inside (``BOHR``).
 """
 from __future__ import annotations
@@ -64,7 +79,7 @@ from .backend import make_mf, make_mol, to_numpy
 
 BOHR = 0.52917721092
 KJ = 2625.4996394799  # Hartree -> kJ/mol
-__all__ = ["Fragment", "UniformField", "Continuum", "almo_eda", "scf_mi", "frozen_density", "surface_potential",
+__all__ = ["Fragment", "UniformField", "Continuum", "PauliFierz", "almo_eda", "scf_mi", "frozen_density", "surface_potential",
            "pcm_energy", "ferf_virtuals", "multipole_operators", "orthogonal_decomposition", "HartreeProduct",
            "hartree_pol", "BOHR", "KJ"]
 
@@ -98,6 +113,110 @@ class UniformField:
 
     def potential(self, points):
         return -np.asarray(points, float).reshape(-1, 3) @ np.asarray(self.field, float)
+
+
+@dataclass
+class PauliFierz:
+    """Cavity modes of the Pauli-Fierz Hamiltonian (dipole approximation, length gauge, coherent-state basis):
+    ``lambdas`` (nmodes,) the coupling strengths |lambda_k| = sqrt(4 pi / V_k) (au), ``polvecs`` (nmodes, 3) the
+    polarization directions in the laboratory frame (normalized here). At the mean-field level the energy does not
+    depend on the mode frequencies.
+
+    ``gauge`` fixes the part of the Fock operator the energy does not: E_DSE is the variance of lambda.d, so the
+    one-body operator may be written with r referred to any point r0, d~ = lambda.(r - r0); the energy, the
+    occupied space and the occupied-virtual block of F do not depend on r0 (for an idempotent density), the
+    orbital energies do. "electronic" (default): r0 = the electronic centroid tr(D r) / N of the density at hand --
+    translation-invariant for any charge; "nuclear": r0 = sum_a Z_a R_a / N (ExaChem's convention; invariant for
+    neutral systems only); "origin": r0 = 0. Only the uncoupled FERFs (orbital-energy denominators) see the
+    difference."""
+    lambdas: np.ndarray
+    polvecs: np.ndarray
+    gauge: str = "electronic"
+
+    def vectors(self):
+        lam = np.atleast_1d(np.asarray(self.lambdas, float))
+        e = np.atleast_2d(np.asarray(self.polvecs, float))
+        if e.shape != (len(lam), 3):
+            raise ValueError("polvecs must be (nmodes, 3), one per lambda")
+        return lam[:, None] * e / np.linalg.norm(e, axis=1, keepdims=True)
+
+    def build(self, mol):
+        return _DipoleSelfEnergy(self, mol)
+
+    def spec(self):
+        return {"lambda_vectors": self.vectors().tolist(), "gauge": self.gauge}
+
+
+class _DipoleSelfEnergy:
+    """E_DSE[D] and its Fock matrix on one molecule (closed shell, D the total density matrix)."""
+
+    def __init__(self, cavity: PauliFierz, mol):
+        if cavity.gauge not in ("electronic", "nuclear", "origin"):
+            raise ValueError(f"gauge {cavity.gauge!r} (electronic | nuclear | origin)")
+        self.gauge = cavity.gauge
+        L = cavity.vectors()
+        with mol.with_common_orig((0.0, 0.0, 0.0)):
+            r = mol.intor("int1e_r", comp=3)
+            rr = mol.intor("int1e_rr", comp=9).reshape(3, 3, mol.nao, mol.nao)
+        self.d = np.einsum("kx,xij->kij", L, r)                       # (nmodes, nao, nao)
+        self.q = 0.5 * np.einsum("kx,ky,xyij->ij", L, L, rr)
+        self.S = mol.intor("int1e_ovlp")
+        self.c_nuc = L @ (mol.atom_charges() @ mol.atom_coords()) / max(mol.nelectron, 1)
+
+    def shift(self, dm):
+        """c_k = lambda_k . r0 of the gauge."""
+        if self.gauge == "origin":
+            return np.zeros(len(self.d))
+        if self.gauge == "nuclear":
+            return self.c_nuc
+        return np.einsum("kij,ji->k", self.d, dm) / float(np.einsum("ij,ji->", self.S, dm))
+
+    def _shifted(self, dm):
+        c = self.shift(dm)
+        dt = self.d - c[:, None, None] * self.S
+        qt = self.q - np.einsum("k,kij->ij", c, self.d) + 0.5 * float(c @ c) * self.S
+        return dt, qt
+
+    def energy_fock(self, dm):
+        dm = np.asarray(dm)
+        dt, qt = self._shifted(dm)
+        X = np.einsum("kij,jl,klm->im", dt, dm, dt, optimize=True)     # sum_k d~ D d~
+        e = float(np.einsum("ij,ji->", qt, dm)) - 0.25 * float(np.einsum("ij,ji->", X, dm))
+        return e, qt - 0.5 * X
+
+    def energy(self, dm):
+        return self.energy_fock(dm)[0]
+
+    def response(self, dm, dm1):
+        """dF for the density change(s) dm1 (.., nao, nao) at dm, the gauge point held (its change does not reach
+        the occupied-virtual block)."""
+        dt, _ = self._shifted(np.asarray(dm))
+        return -0.5 * np.einsum("kij,...jl,klm->...im", dt, np.asarray(dm1), dt, optimize=True)
+
+
+def _with_dse(mf, op: _DipoleSelfEnergy):
+    """Put the dipole self-energy into a pyscf mean-field object's effective potential (energy in ``exc``), as a
+    subclass so that wrappers applied later (PCM, newton) stack on top of it."""
+    base = mf.__class__
+
+    class _DSE(base):
+        def get_veff(self, mol=None, dm=None, *args, **kwargs):
+            if dm is None:
+                dm = self.make_rdm1()
+            v = base.get_veff(self, mol, dm, *args, **kwargs)
+            e, f = op.energy_fock(to_numpy(dm))
+            tags = dict(getattr(v, "__dict__", {}))
+            tags["exc"] = tags.get("exc", 0.0) + e
+            if type(v).__module__.startswith("cupy") or type(v).__module__.startswith("gpu4pyscf"):  # pragma: no cover
+                from gpu4pyscf.lib.cupy_helper import tag_array
+                import cupy
+                return tag_array(v + cupy.asarray(f), **tags)
+            return lib.tag_array(np.asarray(v) + f, **tags)
+
+    _DSE.__name__ = base.__name__ + "DSE"
+    mf.__class__ = _DSE
+    mf._dse = op
+    return mf
 
 
 @dataclass
@@ -208,9 +327,11 @@ def frozen_density(C_blocks, S):
 # the supersystem functional
 # ---------------------------------------------------------------------------
 class _System:
-    """E[D] = E_KS[D] + E_field + G_PCM[D] on one molecule, and its Fock matrix."""
+    """E[D] = E_KS[D] + E_field + E_DSE[D] + G_PCM[D] on one molecule, and its Fock matrix. ``self.mf`` stays the
+    bare KS functional (the xc / exchange pieces of the frozen decomposition are evaluated with it)."""
 
-    def __init__(self, mol, xc, env=None, pcm: Continuum | None = None, grids=None, nlcgrids=None, grid_level=None):
+    def __init__(self, mol, xc, env=None, pcm: Continuum | None = None, grids=None, nlcgrids=None, grid_level=None,
+                 cavity: PauliFierz | None = None):
         self.mol = mol
         self.mf = make_mf(mol, xc)
         self.mf.small_rho_cutoff = 0.0          # never prune a (shared) grid by one state's density
@@ -228,11 +349,20 @@ class _System:
             self.h = self.h + env.h1(mol)
             self.enuc += env.nuclear(mol)
         self.pcm = pcm.build(mol) if pcm is not None else None
+        # the functional is evaluated in the electronic gauge whatever the cavity's (same energy, same occupied-
+        # virtual Fock block, and the well-conditioned occupied / virtual blocks the SCF-MI iteration needs);
+        # the cavity's own gauge only sets the canonical orbital energies of :meth:`scf`
+        self.dse = PauliFierz(cavity.lambdas, cavity.polvecs).build(mol) if cavity is not None else None
+        self.dse_scf = cavity.build(mol) if cavity is not None else None
 
     def energy_fock(self, dm):
         vhf = self.mf.get_veff(self.mol, dm)
         e = float(self.mf.energy_elec(dm, self.h, vhf)[0]) + self.enuc
         F = self.h + to_numpy(vhf)
+        if self.dse is not None:
+            ed, fd = self.dse.energy_fock(to_numpy(dm))
+            e += ed
+            F = F + fd
         epcm = 0.0
         if self.pcm is not None:
             epcm, vp = self.pcm._get_vind(np.asarray(dm))
@@ -242,6 +372,10 @@ class _System:
 
     def energy(self, dm):
         return self.energy_fock(dm)[0]
+
+    def dse_energy(self, dm):
+        """The dipole self-energy of the density (0 without a cavity)."""
+        return 0.0 if self.dse is None else self.dse.energy(to_numpy(dm))
 
     def nlc_energy(self, dm):
         """The nonlocal-correlation (VV10) energy of the density; 0 for a functional without one."""
@@ -271,6 +405,9 @@ class _System:
             h, enuc = self.h, self.enuc
             mf.get_hcore = lambda *a, **k: h
             mf.energy_nuc = lambda *a, **k: enuc
+        if self.dse is not None:
+            _with_dse(mf, self.dse_scf)
+            mf._dse_el = self.dse
         if self.pcm is not None:
             mf = mf.PCM(self.pcm)
         mf.conv_tol, mf.max_cycle = conv_tol, max_cycle
@@ -383,7 +520,10 @@ def ferf_virtuals(mf, orders="MDQ", coupled=False, svd_tol=1e-8, origin=None):
     perturbation operator the occupied-virtual response amplitudes Delta_ai -- uncoupled, M_ai / (e_i - e_a), or
     coupled-perturbed KS -- are SVD'd and the left singular vectors (one per occupied orbital, null vectors dropped)
     define virtuals V = C_vir L; the union over operators, orthonormalized, is the fragment's polarization space
-    beyond its occupied orbitals. Returns (nao, m) AO coefficients, m <= (number of operators) x n_occ."""
+    beyond its occupied orbitals. Returns (nao, m) AO coefficients, m <= (number of operators) x n_occ.
+    For a fragment converged in a cavity (:class:`PauliFierz`) the coupled response includes the dipole self-energy
+    kernel and does not depend on the cavity's ``gauge``; the uncoupled one uses the orbital energies and does
+    (translation-invariant for a charged fragment only in the "electronic" gauge)."""
     mol = mf.mol
     C, e, occ = to_numpy(mf.mo_coeff), to_numpy(mf.mo_energy), to_numpy(mf.mo_occ)
     Co, Cv = C[:, occ > 0], C[:, occ == 0]
@@ -393,12 +533,23 @@ def ferf_virtuals(mf, orders="MDQ", coupled=False, svd_tol=1e-8, origin=None):
     if coupled:
         from pyscf.scf import cphf
         vind = mf.gen_response(singlet=None, hermi=1)
+        dse, dm0 = getattr(mf, "_dse_el", None), to_numpy(mf.make_rdm1())
+        if dse is not None and mf._dse.gauge != "electronic":
+            # the response is gauge-invariant, the conditioning of the equations is not: solve them in the
+            # electronic gauge, with the orbitals made canonical for that Fock matrix (same spaces)
+            F = to_numpy(mf.get_fock(dm=mf.make_rdm1())) - mf._dse.energy_fock(dm0)[1] + dse.energy_fock(dm0)[1]
+            eo, Uo = np.linalg.eigh(Co.T @ F @ Co)
+            ev, Uv = np.linalg.eigh(Cv.T @ F @ Cv)
+            Co, Cv = Co @ Uo, Cv @ Uv
+            h1 = np.einsum("pa,xpq,qi->xai", Cv, ops, Co)
 
         def fvind(mo1):
             mo1 = mo1.reshape(-1, Cv.shape[1], Co.shape[1])
             dm1 = np.einsum("pa,xai,qi->xpq", Cv, mo1, Co) * 2
             dm1 = dm1 + dm1.transpose(0, 2, 1)
-            v1 = vind(dm1)
+            v1 = to_numpy(vind(dm1))
+            if dse is not None:
+                v1 = v1 + dse.response(dm0, dm1)
             return np.einsum("pa,xpq,qi->xai", Cv, v1, Co).reshape(mo1.shape[0], -1)
 
         mo_energy = np.concatenate([eo, ev])
@@ -460,7 +611,11 @@ def orthogonal_decomposition(system: _System, C_blocks, atom_slices, D_blocks, t
     def frag_energy_fock(k, P):
         vhf = mf.get_veff(mol, P)
         e = float(np.einsum("ij,ji->", hA[k], P)) + float(vhf.ecoul) + float(vhf.exc)
-        return e, hA[k] + to_numpy(vhf)
+        F = hA[k] + to_numpy(vhf)
+        if system.dse is not None:                               # the fragment's own dipole self-energy
+            ed, fd = system.dse.energy_fock(P)
+            e, F = e + ed, F + fd
+        return e, F
 
     E0 = [frag_energy_fock(k, D_blocks[k])[0] for k in range(len(no))]
     state = {"n": 0}
@@ -536,7 +691,11 @@ class HartreeProduct:
         mf, mol = self.system.mf, self.system.mol
         vhf = mf.get_veff(mol, P)
         e = float(np.einsum("ij,ji->", self.hA[k], P)) + float(vhf.ecoul) + float(vhf.exc)
-        return e, self.hA[k] + to_numpy(vhf)
+        F = self.hA[k] + to_numpy(vhf)
+        if self.system.dse is not None:      # a product state's dipole variance is the sum of the fragments'
+            ed, fd = self.system.dse.energy_fock(P)
+            e, F = e + ed, F + fd
+        return e, F
 
     def energy_fock(self, Ps):
         """H and the per-fragment Fock matrices F_A = f_A[P_A] + sum_{B != A} (-Vn_B + J[P_B])."""
@@ -651,7 +810,7 @@ def almo_eda(fragments, xc="wb97m-v", basis="def2-tzvpd", field=None, env=None, 
              shared_grid=True, conv_tol=1e-10, scfmi_tol=1e-9, scfmi_gtol=2e-5, verbose=0, with_ct=True,
              return_states=True, frag_dm0=None, disp_free="hf", grid_level=None, with_pol=True,
              frozen_decomp="orthogonal", ortho_tol=1e-5, pol_model="ferf", ferf_orders="MDQ", ferf_coupled=False,
-             ferf_svd_tol=1e-8, hartree=False, hartree_disp=False):
+             ferf_svd_tol=1e-8, hartree=False, hartree_disp=False, cavity: PauliFierz | None = None):
     """ALMO-EDA of ``fragments`` (list of :class:`Fragment`, closed shell). ``field``: uniform field (3,) au, or
     ``env``: any object with ``h1(mol)`` / ``nuclear(mol)``; ``pcm``: a :class:`Continuum` (None: vacuum);
     ``frag_dm0``: initial fragment densities (e.g. the converged ones of a neighbouring geometry in a scan).
@@ -679,6 +838,10 @@ def almo_eda(fragments, xc="wb97m-v", basis="def2-tzvpd", field=None, env=None, 
     ``pol_elec_act`` = H(x_P) - H(x_0), ``pol_exch_act`` = pol - pol_elec_act is reported too. ``hartree_disp``:
     the orthogonal-decomposition dispersion estimate at the frozen, AS(x_H) and ALMO states (``disp_H``,
     ``disp_P``: D(x) - D(x_0)), the part of pol_exch that is interfragment xc beyond exchange. Vacuum only.
+    ``cavity``: a :class:`PauliFierz` cavity; every state (the isolated fragments included) then carries the dipole
+    self-energy, and ``terms`` reports ``frz_dse``, ``pol_dse``, ``ct_dse``, ``int_dse``: the change of E_DSE itself
+    along the chain (part of frz / pol / ct / int, not additional to them; frz_dse sits in mod_pauli -- the cavity
+    adds no classical interfragment term). ``xc="hf"`` gives QED-HF.
 
     Returns a dict: ``terms`` (kJ/mol: cav, cls_elec, disp, mod_pauli, frz, pol, ct, int), ``energies`` (Hartree:
     fragments, frz, scfmi, full), ``solvent`` (per state: the surface potential V, charges q and G = 1/2 q.V on the
@@ -703,7 +866,7 @@ def almo_eda(fragments, xc="wb97m-v", basis="def2-tzvpd", field=None, env=None, 
         atom_slices.append((a0, a1))
         ao_slices.append(slice(int(ao_sl[a0, 2]), int(ao_sl[a1 - 1, 3])))
         a0 = a1
-    sup = _System(mol, xc, env=env, pcm=pcm, grid_level=grid_level)
+    sup = _System(mol, xc, env=env, pcm=pcm, grid_level=grid_level, cavity=cavity)
     grids, nlcgrids = (sup.mf.grids, sup.mf.nlcgrids) if shared_grid else (None, None)
     if shared_grid:
         grids.build()
@@ -712,9 +875,10 @@ def almo_eda(fragments, xc="wb97m-v", basis="def2-tzvpd", field=None, env=None, 
 
     # --- fragments, each in the field and in its own cavity
     frag_sys, frag_mf, C0, D_blocks, e_frag, e_frag_pcm, e_nlc_frag, bases = [], [], [], [], [], [], [], []
+    dse = {"fragments": []}
     for k, f in enumerate(fragments):
         mol_k = make_mol(f.symbols, f.coords, charge=f.charge, spin=0, basis=basis)
-        sys_k = _System(mol_k, xc, env=env, pcm=pcm, grids=grids, nlcgrids=nlcgrids)
+        sys_k = _System(mol_k, xc, env=env, pcm=pcm, grids=grids, nlcgrids=nlcgrids, cavity=cavity)
         mf_k = sys_k.scf(dm0=None if frag_dm0 is None else frag_dm0[k], conv_tol=conv_tol)
         C = to_numpy(mf_k.mo_coeff)[:, to_numpy(mf_k.mo_occ) > 0]
         Cb = np.zeros((mol.nao, C.shape[1]))
@@ -735,6 +899,7 @@ def almo_eda(fragments, xc="wb97m-v", basis="def2-tzvpd", field=None, env=None, 
         C0.append(Cb)
         D_blocks.append(Dk)
         e_frag.append(float(mf_k.e_tot))
+        dse["fragments"].append(sys_k.dse_energy(mf_k.make_rdm1()))
         e_frag_pcm.append(float(mf_k.with_solvent.e) if pcm is not None else 0.0)
         e_nlc_frag.append(_disp_part(sup, Dk, disp_free) if frozen_decomp == "classical" else 0.0)
         if verbose:
@@ -743,6 +908,8 @@ def almo_eda(fragments, xc="wb97m-v", basis="def2-tzvpd", field=None, env=None, 
     # --- frozen
     D_frz = density(C0, sup.S)
     e_frz, F_frz, g_frz = sup.energy_fock(D_frz)
+    dse["frz"] = sup.dse_energy(D_frz)
+    dse_terms = {"frz_dse": dse["frz"] - sum(dse["fragments"])} if cavity is not None else {}
     e_cls_vac = _cross_coulomb(sup, D_blocks, atom_slices)
     e_cav, e_scr, solvent = 0.0, 0.0, None
     if pcm is not None:
@@ -780,9 +947,10 @@ def almo_eda(fragments, xc="wb97m-v", basis="def2-tzvpd", field=None, env=None, 
     if not with_pol:
         out = {"terms": {k: v * KJ for k, v in {"cav": e_cav, "cls_elec": e_cls_vac + e_scr, "cls_elec_vac": e_cls_vac,
                                                  "cls_elec_scr": e_scr, "disp": e_disp, "mod_pauli": e_pauli,
-                                                 "frz": e_frz_int}.items()},
-               "energies": {"fragments": e_frag, "frz": e_frz}, "solvent": solvent,
+                                                 "frz": e_frz_int, **dse_terms}.items()},
+               "energies": {"fragments": e_frag, "frz": e_frz, "dse": dse}, "solvent": solvent,
                "info": {"xc": xc, "basis": basis, "pcm": None if pcm is None else pcm.spec(), "time": time.time() - t0,
+                        "cavity": None if cavity is None else cavity.spec(),
                         "ortho": ortho}}
         if return_states:
             out["states"] = {"mol": mol, "system": sup, "fragment_mf": frag_mf, "C_frz": C0, "D_frag": D_blocks,
@@ -792,6 +960,9 @@ def almo_eda(fragments, xc="wb97m-v", basis="def2-tzvpd", field=None, env=None, 
     C_pol, e_pol_tot, info_mi = scf_mi(sup, C0, bases, tol=scfmi_tol, gtol=scfmi_gtol, verbose=verbose > 1, log=log)
     D_pol = density(C_pol, sup.S)
     e_pol = e_pol_tot - e_frz
+    dse["scfmi"] = sup.dse_energy(D_pol)
+    if cavity is not None:
+        dse_terms["pol_dse"] = dse["scfmi"] - dse["frz"]
     if verbose:
         print(f"scf-mi: E {e_pol_tot:.10f}  pol {e_pol * KJ:.3f} kJ/mol  ({info_mi['iters']} it, {time.time() - t0:.0f}s)",
               flush=True)
@@ -841,6 +1012,9 @@ def almo_eda(fragments, xc="wb97m-v", basis="def2-tzvpd", field=None, env=None, 
         e_full = float(mf_full.e_tot)
         D_full = to_numpy(mf_full.make_rdm1())
         e_ct = e_full - e_pol_tot
+        dse["full"] = sup.dse_energy(D_full)
+        if cavity is not None:
+            dse_terms["ct_dse"] = dse["full"] - dse["scfmi"]
         if verbose:
             print(f"full: E {e_full:.10f}  ct {e_ct * KJ:.3f} kJ/mol  ({time.time() - t0:.0f}s)", flush=True)
         if pcm is not None:
@@ -854,12 +1028,16 @@ def almo_eda(fragments, xc="wb97m-v", basis="def2-tzvpd", field=None, env=None, 
         terms["ct"] = e_ct
     terms.update(hartree_terms)
     terms["int"] = e_frz_int + e_pol + (e_ct or 0.0)
+    if cavity is not None:
+        dse_terms["int_dse"] = sum(dse_terms.values())
+        terms.update(dse_terms)
     out = {
         "terms": {k: v * KJ for k, v in terms.items()},
-        "energies": {"fragments": e_frag, "frz": e_frz, "scfmi": e_pol_tot, "full": e_full},
+        "energies": {"fragments": e_frag, "frz": e_frz, "scfmi": e_pol_tot, "full": e_full, "dse": dse},
         "solvent": solvent,
         "info": {"xc": xc, "basis": basis, "field": None if field is None else list(map(float, field)),
                  "pcm": None if pcm is None else pcm.spec(), "scfmi_iters": info_mi["iters"],
+                 "cavity": None if cavity is None else cavity.spec(),
                  "pol_model": pol_model, "ferf": {"orders": ferf_orders, "coupled": ferf_coupled,
                                                   "nvirt": [b.shape[1] - c.shape[1] for b, c in zip(bases, C0)]}
                  if pol_model == "ferf" else None,

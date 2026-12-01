@@ -1,0 +1,43 @@
+# Response spaces of the eight ct_model ions, Rb+, and the noble gases at the ct_model level of theory.
+out = "species_wb97mv_tzvpd"
+
+[method]
+xc = "wb97m-v"            # VV10 off (nlc = false is the default)
+basis = "def2-tzvpd"
+ecp = "def2-tzvpd"        # applied to Rb, Cs, I, Xe
+grid_level = 4
+
+[site]
+acceptor = "radical"      # cations: the ns orbital of the neutral atom (works for every element; MINAO stops at Ar)
+
+[levels]
+kernel = "full"           # response kernel with f_xc: the method's own coupled response
+
+[modes]
+probes = ["dipole", "quadrupole", "breathing"]
+
+[species]                 # symbol = charge
+Li = 1
+Na = 1
+K = 1
+Rb = 1
+Cs = 1
+F = -1
+Cl = -1
+Br = -1
+I = -1
+He = 0
+Ne = 0
+Ar = 0
+Kr = 0
+Xe = 0
+
+[sets.m9]                 # nine response functions from multipole probes (the set used so far)
+probes = ["dipole", "quadrupole", "breathing"]
+radial = { default = { s = 1, p = 1, d = 1 } }
+
+[sets.mi13]               # the same nine plus s' and p' from the interior probes (a neighbour inside the atom)
+probes = ["dipole", "quadrupole", "breathing"]
+radial = { default = { s = 1, p = 1, d = 1 } }
+extra_probes = ["coulomb", "ifield", "igradient"]
+extra_radial = { default = { s = 1, p = 1 } }
