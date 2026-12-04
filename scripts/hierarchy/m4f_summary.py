@@ -27,12 +27,15 @@ def rows(folder):
 if __name__ == "__main__":
     R = rows(sys.argv[1] if len(sys.argv) > 1 else "runs/m4f_closed")
     print("Level-4 energy in kJ/mol; the error columns are (variant - exact).\n")
-    print("| pair | R / A | exact | model | error | drive only | G only | Coulomb only | drive residual | lowest eigenvalue exact / model |")
-    print("|---|---|---|---|---|---|---|---|---|---|")
+    so = "model, second order" in R[0]
+    print("| pair | R / A | exact | model | error | drive only | G only | Coulomb only | drive residual | lowest eigenvalue exact / model |"
+          + (" model, second-order drive | error |" if so else ""))
+    print("|---|---|---|---|---|---|---|---|---|---|" + ("---|---|" if so else ""))
     for r in R:
         e = r["exact"]
         print(f"| {r['pair']} | {r['R']:.2f} | {e:.2f} | {r['model']:.2f} | {r['model'] - e:+.2f} | {r['model drive, exact G'] - e:+.2f} | "
               f"{r['exact drive, model G'] - e:+.2f} | {r['model Coulomb only'] - e:+.2f} | {r['drive residual']:.2f} | "
-              f"{r['stability exact']:.2f} / {r['stability model']:.2f} |")
+              f"{r['stability exact']:.2f} / {r['stability model']:.2f} |"
+              + (f" {r['model, second order']:.2f} | {r['model, second order'] - e:+.2f} |" if so else ""))
     print("\ndrive only: model d_es + d_x with the exact stiffness. G only: exact drive with the model on-site G. Coulomb only: closed-form d_es and T, "
           "rest exact. drive residual: |d_x exact - model| / |d exact| in the K_on^-1 metric. lowest eigenvalue: of K against K_on.")

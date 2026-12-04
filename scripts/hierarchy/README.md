@@ -242,3 +242,81 @@ New probe kinds in `hierarchy.py`, usable in `[site] probes` and `[modes] probes
 - `m4f_summary.py runs/m4f_closed > table.md`: table of errors.
 - `slater_kernels.radial_pair` caches compiled radial functions in `kernel_cache.sqlite` (or `$SLATER_KERNEL_CACHE`).
 - Note: `m4f_note.md`.
+
+## Network on the many-body drive, and the second-order term (2026-11-30, evening)
+
+- `cluster_targets.py species_dir fits_dir cluster_frames.json [--drive-only] [--rows ...]`: exact level-4 drive (and stiffness) of clusters and of their pairs; writes the strictly many-body parts to `runs/clusters/`.
+- `m4f_cluster.py species_dir fits_dir runs/clusters/*.npz`: closed-form pieces per neighbour and the overlap-weighted channels (needs rsfff) -> `runs/cluster_pieces/`.
+- `m4f_nn.py runs/cluster_pieces [--base closed] [--overlap-term] [--mix]`: the cmm encoder (rsfff + bb, torch) on the three-body channels, factors on the pair drive; trained on the many-body drive.
+- `second_order.py`, `second_order_cluster.py`, `second_order_monopole.py`: the overlap expansion of the drive with exact integrals (pairs, many-body part, reduction to site potentials).
+- `m4f.py` now also returns `o2` and the second-order drive `d_x2`; `runs/m4f_closed2/` is the 60-pair run with it.
+- Notes: `m4f_nn_note.md`, `second_order_note.md`.
+
+## Closed-form many-body drive (2026-12-01)
+
+- `second_order_dipole.py`, `second_order_allorder.py out.json files`, `second_order_ri.py out.json files`: exact-integral tests of the field form (fails), of all orders, and of the reduction of three-centre elements to one-centre blocks.
+- `m4f_allorder.py species_dir fits_dir runs/cluster_pieces/*.npz`: the drive of a cluster to all orders from closed-form pieces; adds `d_ao`, `d_ao_pairsum`, `mb_ao` to each pieces file.
+- `m4f_nn.py ... --closed-many-body`: network on what the closed form leaves.
+- Note: `many_body_closed_note.md`.
+
+## All-order drive: block diagnostics and repairs (2026-12-01, afternoon)
+
+- `allorder_blocks.py species_dir fits_dir runs/pairs/X.npz [--occ fit]`: each block of the closed-form W replaced by exact integrals (pairs). `allorder_blocks_cluster.py`: the same for the many-body drive of clusters, with variants of the three-centre expansion. `two_centre_test.py`: the two-centre block in detail.
+- `allorder_pairs.py species_dir fits_dir runs/pairs/*.npz [--occ fit]`: all-order drive on the stored pairs against the first- and second-order closures.
+- `occupied_density.py`: fitted products of occupied orbitals (occupied-occupied blocks of a neighbour's potential).
+- `slater_orbitals.true_images`: target images built in real space (switch `TRUE_IMAGES`); `m4f_allorder.py --occ fit|point --redo`.
+- `allorder_summary.py runs/cluster_pieces [other]`: many-body result by salt and size.
+- Note: `allorder_progress_note.md`.
+
+## Pair-additive all-order drive + centroid feature for the many-body network (2026-12-01, evening)
+
+- `m4f_cluster.py species_dir fits_dir runs/clusters/*.npz [--redo] [--features-only]`: per neighbour the classical drive, the first-order and the all-order pair exchange drive (`dxao_pair`), the overlap factor, the Steinhardt channels and the centroid features (`cen_a`, `cen_b`, `cen_lambda`).
+- `m4f_nn.py runs/cluster_pieces --base ao --centroid-term [--linear] [--mix] [--train-max 4] --out runs/m4f_nn2`: many-body drive on top of the pair-additive model.
+- `cluster_targets.py ... --max-load / --min-load`: memory guard (basis functions x sites).
+- Note: `centroid_feature_note.md`.
+
+## Network steps: bounded inputs, larger clusters, pair remainder (2026-12-01, night)
+
+- `m4f_nn.py ... --inputs bounded [--no-pair-factors] [--train-max 6]`: intensive encoder inputs; training-size cut.
+- `cluster_targets.py ... --max-memory 1200`: direct integral builds, so clusters of 10-12 ions fit in memory.
+- `pair_remainder.py runs/cluster_pieces runs/pair_scan_pieces [--hold-out K-Cl,Na-F] [--scans species_dir fits_dir runs/pairs/*.npz]`: network for the non-additive remainder of the pair drive.
+- `pair_scan_frames.json`: the 90 pair-scan geometries (targets in `runs/pair_scans/`, pieces in `runs/pair_scan_pieces/`).
+- Note: `network_steps_note.md`.
+
+## Pair remainder: transferable and bounded (2026-12-01, late)
+
+- `pair_remainder.py <pieces folders> --species physical --bounded --cap 1 [--cv] [--hold-out K-Cl,Na-F] [--scans ...]`: `--cv` leaves each species pair out in turn.
+- `species_inputs.json`: physical inputs per species. `pair_scan_frames_cross.json`: scans of the cross pairs.
+- Note: `pair_remainder_note.md`.
+
+## Torch port, the whole model, noble gases (2026-12-01, night)
+
+- `m4f_torch.py species_dir fits_dir --check FILES | --forces FILES | --pieces TARGET_FILES --out DIR [--no-g]`: the pair pieces in torch (batched, differentiable in the positions); `--pieces` writes pieces files for the networks (replaces m4f_cluster.py for that; no ECP ions).
+- `m4f_model.py --pair MODEL --mb MODEL [--g es-like|all|unlike|es|none] --energies PIECES --k4 runs/cluster_k4 | --forces species_dir fits_dir FILES | --xyz species_dir fits_dir file.xyz N`: closed form + both networks; end-to-end energies against the exact stiffness, autograd forces against finite differences, extxyz frames.
+- `cluster_stiffness.py`: exact stiffness of whole clusters -> `runs/cluster_k4/`; `--select` writes `e2e_frames.json` (kept out of both networks with `--exclude`).
+- `conditioning_study.py`: rounding noise against `slater_orbitals.RCOND_FINAL` (now 1e-6; pieces from before used 1e-10). `compare_pieces.py A B`: pair-drive error of two sets of pieces.
+- `pair_remainder.py ... --hold-out-species K`, `--cv --cv-ions`; `run_noble_tests.sh`: the transfer tests. `m4f_cluster.overlap_centroid` is closed form.
+- Pieces: `runs/pieces_t/{clusters,scans,scans_cross,scans_noble,e2e}`. Models: `runs/pair_remainder4/` (ions; `with_noble/`), `runs/m4f_nn4/`. Note: `torch_port_note.md`.
+
+## Static G to all orders (2026-12-02)
+
+- `g_allorder.py species_dir fits_dir Na-Cl:2.4 Cl-Cl:3.2`: Hessian formula with the Fock operator fixed (checked against the generator), closed form from site quantities for pairs. `g_allorder_blocks.py`, `g_allorder_blocks2.py`: block replacement.
+- `cluster_static.py species_dir fits_dir PIECES runs/cluster_k4`: exact static stiffness of clusters (one Fock build), split of the stiffness error into static and kernel parts.
+- `m4f_torch.py`: pieces now carry `Gao_pair`, `Goff` (static G pair by pair, in the field of the other sites unless `--no-embed`) and `Gcl` (formula on the whole cluster). `m4f_model.py --g all-order`. Default stays `es-like`. Note: `g_allorder_note.md`.
+
+## Learned stiffness (2026-12-02, afternoon)
+
+- `g_learn.py --train runs/pieces_g/train --k4 runs/train_k4 --test runs/pieces_t/e2e4 --test-k4 runs/cluster_k4 [--no-env] [--max-train-sites 2]`: bounded multiples of the closed-form G blocks, trained on exact stiffness. `m4f_model.py --gnet runs/g_learn/model_env_cap1.pt` uses it in place of `--g`.
+- `cluster_stiffness.py` also takes pair files; `g_train_clusters.json` lists the training clusters. Note: `g_learn_note.md`.
+
+## Many-body drive: larger clusters and energy in the loss (2026-12-02, evening)
+
+- `m4f_nn.py PIECES ... --train-max 12 --energy-weight 1 --gnet runs/g_learn/model_env_cap1.pt --seed S --tag _name`: energy term with the model stiffness. `e2e_frames2.json`: frames excluded from training. `m4f_torch.py --no-cluster-g` skips the whole-cluster static G. Note: `mb_energy_note.md`.
+
+## Frozen energy (2026-12-02, evening)
+
+- `frozen_energy.py species_dir fits_dir FOLDERS`: closed-form E_x + E_orth against the exact frozen energy. `frozen_learn.py [--with-clusters]`: bounded factors on the two terms. `m4f_torch.py` pieces carry `ef1_pair`, `efx_pair`, `ef_cluster`. Note: `frozen_energy_note.md`.
+
+## ECP ions (2026-12-02, night)
+
+- `ecp_separable.py`: separable form of a neighbour's ECP against exact integrals. `ecp_block.py`: the block in the Slater working basis (`fit`, `block`); used by `m4f_torch.py` for Rb, Cs, I. `ecp_pairs.py`: pair drive against `runs/pairs`. `pair_scan_frames_ecp.json`: scans. Pair network: `runs/pair_remainder5/`. Note: `ecp_block_note.md`.

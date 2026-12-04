@@ -6,7 +6,8 @@
 Model pieces (no calculation on the pair, except Gaussian integrals of the ECP operator where an ion has one):
     K_on        species file
     d_es, T     closed-form Coulomb kernels of the shell fits                       (slater_kernels.Pair)
-    d_x         separable exact exchange + first-order orthogonality, Slater overlap and kinetic integrals
+    d_x         separable exact exchange + first-order orthogonality, Slater overlap and kinetic integrals;
+                second order ("d_x2"): + tau s (phi_A + phi_B), the overlap factor times the site potentials
     G on-site   first-order static form from the same integrals + electrostatics of the fitted second-order densities
 Written per geometry: exact and model d_x and G, and their differences (what a network would be asked for).
 """
@@ -31,12 +32,23 @@ NSL = 6
 ECP = {"Rb", "Cs", "I", "Xe"}
 
 
-def model(cfg, A, B, R_ang, species):
+def lift(X):
+    """Rotation-level gradient from a mode-level drive: gamma = K Bm K_on^-1 d (exact for the probes that define the modes)."""
+    if "lift" not in X:
+        X["lift"] = X["sp"]["K"] @ X["sp"]["Bm"] @ np.linalg.inv(X["sp"]["Pi_inv"])
+    return X["lift"]
+
+
+def model(cfg, A, B, R_ang, species, Rvec=None, with_G=True):
+    """Closed-form pieces of the pair A, B. Rvec (bohr, R_B - R_A) places B anywhere; default: on the z axis at R_ang.
+    (The Gaussian ECP block is only set up for the z axis.)"""
     sides = (A, B)
     site = [sd.site_matrices(cfg, X) for X in sides]
     fits = [so.fit_species(cfg, X, NSL) for X in sides]
     rho2 = [so2.fit_species(cfg, X, NSL) for X in sides]
-    Rv = np.array([0.0, 0.0, R_ang / BOHR])
+    Rv = np.array([0.0, 0.0, R_ang / BOHR]) if Rvec is None else np.asarray(Rvec, float)
+    if Rvec is not None and {A["sym"], B["sym"]} & ECP:
+        raise NotImplementedError("ECP block for a general orientation")
     key = (A["sym"], B["sym"])
     if key not in et._PAIRS:
         et._PAIRS[key] = sk.Pair(species[A["sym"]], species[B["sym"]])
@@ -44,7 +56,7 @@ def model(cfg, A, B, R_ang, species):
     nm = [X["sp"]["Bm"].shape[1] for X in sides]
     n = sum(nm)
     off = [0, nm[0]]
-    d_es, Tf, d_x, G = np.zeros(n), np.zeros((n, n)), np.zeros(n), np.zeros((n, n))
+    d_es, Tf, d_x, G, o2 = np.zeros(n), np.zeros((n, n)), np.zeros(n), np.zeros((n, n)), np.zeros(n)
     ia, ib = np.array(species[A["sym"]].index), nm[0] + np.array(species[B["sym"]].index)
     d_es[ia], d_es[ib] = dA, dB
     Tf[np.ix_(ia, ib)] = T
@@ -73,6 +85,10 @@ def model(cfg, A, B, R_ang, species):
         if vecp[b] is not None:
             M = M + vecp[b][na:, sa["ncore"]:na]
         d_x[off[a]:off[a] + nm[a]] = Bm.T @ (4.0 * M).ravel()
+        # second order, reduced to site potentials: g2 / 4 = tau s (phi_A + phi_B); stored without the potentials
+        o2[off[a]:off[a] + nm[a]] = Bm.T @ (4.0 * Sab[na:, :nb] @ Sab[sa["ncore"]:na, :nb].T).ravel()
+        if not with_G:
+            continue
         VB = Sab @ sb["Kx"] @ Sab.T + (vecp[b] if vecp[b] is not None else 0.0)
         s_ = Sab[:, :nb]
         U = np.zeros((nb, Sab.shape[0]))
@@ -84,7 +100,9 @@ def model(cfg, A, B, R_ang, species):
         blk = blk + so2.g_electrostatic(rho2[a], species[sides[b]["sym"]], Rv if a == 0 else -Rv,
                                         key=(sides[a]["sym"], sides[b]["sym"], NSL))
         G[off[a]:off[a] + nm[a], off[a]:off[a] + nm[a]] = blk
-    return dict(electrostatic=e_el, d_es=d_es, T=Tf, d_x=d_x, G=G)
+    # for the pair alone phi_A + phi_B = -(q_A + q_B) / R (point charges): zero for a neutral pair
+    phi = -(A["q"] + B["q"]) / np.linalg.norm(Rv)
+    return dict(electrostatic=e_el, d_es=d_es, T=Tf, d_x=d_x, G=G, o2=o2, d_x2=d_x + phi * o2)
 
 
 def compare(cfg, sides, path, species):
@@ -109,11 +127,14 @@ def compare(cfg, sides, path, species):
            "model drive, exact G": e(K_on + T + G, m["d_es"] + m["d_x"]),
            "exact drive, model G": e(K_on + T + m["G"], d),
            "model Coulomb only": e(K_on + m["T"] + G, m["d_es"] + d_x),
+           "model, second order": e(K_on + m["T"] + m["G"], m["d_es"] + m["d_x2"]),
+           "second-order drive, exact G": e(K_on + T + G, m["d_es"] + m["d_x2"]),
+           "rel d_x second order": float(np.linalg.norm(m["d_x2"] - d_x) / max(np.linalg.norm(d_x), 1e-300)),
            "electrostatic exact": float(z["electrostatic"]) * KJ, "electrostatic model": m["electrostatic"] * KJ,
            "rel d_x": float(np.linalg.norm(m["d_x"] - d_x) / max(np.linalg.norm(d_x), 1e-300)),
            "rel G": float(np.linalg.norm(m["G"] - Gon) / max(np.linalg.norm(Gon), 1e-300))}
     arrays = dict(labels=z["labels"], nA=nA, R=R_ang, K_on=K_on, d_es_exact=d_es, d_es_model=m["d_es"], T_exact=T, T_model=m["T"],
-                  d_x_exact=d_x, d_x_model=m["d_x"], d_x_residual=d_x - m["d_x"], G_exact=G, G_model=m["G"],
+                  d_x_exact=d_x, d_x_model=m["d_x"], d_x_residual=d_x - m["d_x"], o2=m["o2"], d_x_model2=m["d_x2"], G_exact=G, G_model=m["G"],
                   G_residual=G - m["G"])
     return row, arrays
 

@@ -62,7 +62,7 @@ def fit_species(cfg, X, n=6):
         nrm = np.sum(wr * Rs * Rs, axis=1)
         act = nrm > 1e-12 * max(nrm.max(), 1e-300)
 
-        def solve(par):
+        def solve(par, rcond=1e-10):
             z = np.exp(par[0]) * (1.0 + np.exp(par[1])) ** np.arange(n)
             B = np.array([r ** (L + x) * np.exp(-zz * r) for zz in z for x in (0, 1)])
             Bw = B * np.sqrt(wr)
@@ -73,9 +73,9 @@ def fit_species(cfg, X, n=6):
                 q = (B @ wr) / scale
                 q = q / np.linalg.norm(q)
                 Pq = np.eye(len(q)) - np.outer(q, q)
-                c = Pq @ np.linalg.lstsq(A @ Pq, rhs, rcond=1e-10)[0]
+                c = Pq @ np.linalg.lstsq(A @ Pq, rhs, rcond=rcond)[0]
             else:
-                c = np.linalg.lstsq(A, rhs, rcond=1e-10)[0]
+                c = np.linalg.lstsq(A, rhs, rcond=rcond)[0]
             c = (c / scale[:, None]).T
             return z, c, np.sum(wr * (c @ B - Rs) ** 2, axis=1)
         best = None
@@ -84,7 +84,7 @@ def fit_species(cfg, X, n=6):
                          method="Nelder-Mead", options=dict(xatol=1e-3, fatol=1e-4, maxiter=300))
             if best is None or o.fun < best.fun:
                 best = o
-        z, c, res = solve(best.x)
+        z, c, res = solve(best.x, so.RCOND_FINAL or 1e-10)
         fit["prims"][L] = [(L, x, float(zz)) for zz in z for x in (0, 1)]
         fit["coef"][L] = c.reshape(len(pairs), 2 * L + 1, -1)
         err += res.reshape(len(pairs), -1).sum(1) / (2 * L + 1)
