@@ -24,7 +24,7 @@ packages = ["bb"]
 # "Environments"). rsfff and bb themselves are not installed into it: the package stages them (PYTHONPATH).
 # torchff-lib is [build.torchff] below (compiled against the env's torch); torch-cluster (optional) is not here.
 [environment]
-conda = ["python 3.12.*", "pip", "setuptools", "wheel", "packmol"]
+conda = ["python 3.12.*", "pip", "setuptools", "wheel", "packmol", "geometric"]
 pypi = [
     "torch >=2.11",                 # PyPI: CPU/MPS on macOS, CUDA 13 on Linux
     "numpy",
@@ -35,9 +35,16 @@ pypi = [
     "torch-sim-atomistic",
     "cuequivariance >=0.10",
     "cuequivariance-torch >=0.10",
+    "pyscf >=2.14",                 # reference data: label.bonded (rsfff.bonded_data), qc.hierarchy, rsfff.qcgen
 ]
+# geometric (gpu4pyscf's dependency, pyscf's optimizer) comes from conda-forge: on PyPI it is an sdist only, which
+# pixi cannot lock for linux-64 from another platform. pyscf-properties (qcgen.compute's CPU CPHF) is sdist-only and
+# not on conda-forge: install it by hand where the CPU polarizability path is needed.
 [environment.target.linux-64]
-pypi = ["cuequivariance-ops-torch-cu13"]   # the fused CUDA ops, matching PyPI torch's CUDA 13
+pypi = [
+    "cuequivariance-ops-torch-cu13",  # the fused CUDA ops, matching PyPI torch's CUDA 13
+    "gpu4pyscf-cuda13x",              # the GPU backend of the reference data, on the same CUDA 13
+]
 
 # torchff-lib (external/torchff-lib, the heindelj fork), built at each linux-64 site inside the environment, against
 # its torch -- what scripts/build_torchff_perlmutter.sh does: the CUDA kernels where nvcc is (Perlmutter: the

@@ -34,3 +34,11 @@ timeout_minutes = 2880
 [run."md.cmm"]
 command = "bash {worker}/bin/cmm_md_worker.sh run {workdir}"
 timeout_minutes = 1440
+# Reference data with pyscf / gpu4pyscf (no project dir): the bonded model's monomer labels (rsfff.bonded_data_worker)
+# and the cmm hierarchy's levels on one cluster (rsfff.qcgen.hierarchy_worker, running $RSFFF_SCRIPTS/hierarchy/hierarchy.py).
+[run."label.bonded"]
+command = "bash {worker}/bin/py_worker.sh rsfff.bonded_data_worker run {workdir}"
+timeout_minutes = 1440
+[run."qc.hierarchy"]
+command = "bash {worker}/bin/py_worker.sh rsfff.qcgen.hierarchy_worker run {workdir}"
+timeout_minutes = 720
