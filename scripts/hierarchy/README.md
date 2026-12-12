@@ -320,3 +320,49 @@ New probe kinds in `hierarchy.py`, usable in `[site] probes` and `[modes] probes
 ## ECP ions (2026-12-02, night)
 
 - `ecp_separable.py`: separable form of a neighbour's ECP against exact integrals. `ecp_block.py`: the block in the Slater working basis (`fit`, `block`); used by `m4f_torch.py` for Rb, Cs, I. `ecp_pairs.py`: pair drive against `runs/pairs`. `pair_scan_frames_ecp.json`: scans. Pair network: `runs/pair_remainder5/`. Note: `ecp_block_note.md`.
+
+## One engine for CPU and GPU, full wB97M-V with its VV10 parts (2026-12-07)
+
+- `rsfff.qcgen.hier_engine`: `Engine` (Fock, J/K, semilocal xc, VV10 potential, response kernels) and `Space` for every
+  stage here; `hierarchy.Engine` / `hierarchy.Space` and `rsfff.qcgen.frozen_split` use it. `[method] backend = "auto" |
+  "cpu" | "gpu"` (gpu4pyscf), `density_fit` with `auxbasis = "autoaux"` built per element (monomers, pairs and clusters
+  share the functions), `xc_grid` / `nlc_grid` (Q-Chem's (99, 590) / (50, 194)). Old species files (no `backend` key)
+  read as before: exact integrals, `grid_level`, no VV10, CPU; on them the targets reproduce the stored ones to 1e-9 kJ/mol.
+- The VV10 split at the same orbitals: the gradient is linear in F and the Hessian-vector product in (F, dF), so
+  `Space.hess_vec_parts` gives K and its VV10 part from one set of response builds, `Space.gradient(st, v_nlc)` the drive's.
+  Species files carry `energy_vv10`, `K_vv10`, `Pi_inv_vv10`, `alpha_novv10`; `frozen_split` reports
+  `frozen = frozen_novv10 + vv10` (`vv10_nadd`, `vv10_orth`, `vv10_grid`) and writes `d_vv10`, `K4_vv10`, `e4_novv10`, ...
+- `frozen_split.frame_record(..., stiffness=True)`: the exact K4 of the cluster and of every pair (cluster_targets.py's
+  fields: K4, K_pairsum, K_mb, e4, ...), one response build per mode.
+- Config: `configs/species_wb97mv_vv10_df_m22i.toml`. Tests: `tests/test_hier_engine.py` (finite differences of the full
+  and of the VV10 kernel, the split against an engine with VV10 off, GPU against CPU where there is a GPU).
+- ChemLab (research/ct_model): job types `ct/rsfff.species` (monomer stage -> species.tar) and `ct/rsfff.frozen_split`
+  (species tar input, `stiffness`, `backend`, `gpus`); workflow `hierarchy_labels` (species -> build -> targets).
+  On Perlmutter: venv `/global/common/software/m3196/heindelj/envs/hier`, rsfff in `ct_model/_deps/rsfff` (sync.sh up).
+
+### Larger frames: device assembly, e4 by conjugate gradients, and the density-fitting ceiling (2026-12-07)
+
+- `hier_engine.Space` assembles the Hessian columns with matrix products on the engine's device (cupy on a GPU). The
+  host einsums were 64 % of an 18-ion stiffness (190 of 298 s); K4 is unchanged (1e-15 against the stored targets on
+  the CPU, e4 to 1e-6 kJ/mol on the GPU). A full K4 now costs ~n^3: 105 s at 18 ions, 440 s at 27 (A100, NaCl).
+- `frame_record(..., stiffness="solve")` gives e4 and e4_novv10 (and x = K4^-1 d) by conjugate gradients
+  preconditioned with the on-site blocks, both systems from one pair of response builds per iteration
+  (`frozen_split._solve_pcg`): 7-10 iterations at 3-32 ions, the same e4 as the dense solve to 1e-6 kJ/mol, 139 s
+  instead of 440 s at 27 ions. A non-positive curvature stops the solve and reports `k4_positive = false`.
+- `k4_min_eig` (full K4) reports the lowest eigenvalue of K4 at unit diagonal: e4 is only defined while it is > 0.
+- gpu4pyscf keeps the DF tensors in host memory once they outgrow the GPU, and they grow ~n^3 here (diffuse TZVPD,
+  autoaux, the range-separated exchange's second set): 26 GB at 27 ions, 44 GB at 32, 149 GB at 48. Clusters past
+  ~40 ions need a path without density fitting, with the monomer energies evaluated in the same Hamiltonian.
+
+### Past 40 ions: no density fitting (2026-12-07)
+
+gpu4pyscf 1.9.3 has no direct or semi-direct density fitting: `DF.use_gpu_memory` only chooses where the whole
+three-index tensor lives (GPU, or pinned host memory when it does not fit), and with a range-separated functional there
+are two of them. That is the n^3 host memory of the large frames (44 GB at 32 ions, 149 GB at 48). Its non-DF J/K is
+integral-direct and stores nothing, so the large frames run with `density_fit = false`
+(`configs/species_wb97mv_vv10_m22i.toml`, its own monomer stage: ~55 min on one A100, I- 451 s). e4 by conjugate
+gradients, one A100: 18 ions 91 s (1.9 GB host), 48 ions 734 s (8.4 GB), 64 ions 1556 s (18.8 GB), 10 iterations, K4
+positive. Against DF on the same 18-ion frame: e4 -203.038 vs -203.043, frozen -6203.07 vs -6203.01 kJ/mol. The
+two sets are each consistent with their own monomers; do not mix a DF species folder with non-DF clusters.
+(`Engine.resp_jk` now takes the device arrays the space's `hess_vec` hands it; the jk kernel of the species stage had
+failed on a GPU since the device assembly.)

@@ -1,0 +1,51 @@
+# Full wB97M-V (VV10 on, its parts stored separately), no density fitting (integral-direct J/K: nothing stored, for the 48-125-ion frames), Q-Chem grids (2026-12-07). Otherwise species_wb97mv_m22i.toml.
+# Response spaces of the eight ct_model ions, Rb+, and the noble gases at the ct_model level of theory.
+out = "species_wb97mv_vv10_m22i"
+
+[method]
+xc = "wb97m-v"
+nlc = true                # the full functional; the species files carry the VV10 parts (energy_vv10, K_vv10, Pi_inv_vv10)
+basis = "def2-tzvpd"
+ecp = "def2-tzvpd"        # applied to Rb, Cs, I, Xe
+density_fit = false       # gpu4pyscf direct J/K; DF keeps naux*nao^2 in memory (~150 GB at 48 ions)
+auxbasis = ""
+xc_grid = [99, 590]       # Q-Chem's grids for wB97M-V (the EDA labels')
+nlc_grid = [50, 194]
+backend = "auto"          # gpu4pyscf when a GPU is there
+conv_tol = 1e-10
+
+[site]
+acceptor = "radical"      # cations: the ns orbital of the neutral atom (works for every element; MINAO stops at Ar)
+
+[levels]
+kernel = "full"           # response kernel with f_xc: the method's own coupled response
+
+[modes]                   # probes of the reference stages (all electrons, valence shell in the full virtual space)
+probes = ["dipole", "quadrupole", "breathing", "r2dipole", "octupole"]
+
+[mode_sets]               # moments carried by each species (mode_study.md): 19 on anions and noble gases, 4 on cations
+cation = ["dipole", "breathing"]
+anion = ["dipole", "quadrupole", "breathing", "r2dipole", "octupole"]
+neutral = ["dipole", "quadrupole", "breathing", "r2dipole", "octupole"]
+
+[species]                 # symbol = charge
+Li = 1
+Na = 1
+K = 1
+Rb = 1
+Cs = 1
+F = -1
+Cl = -1
+Br = -1
+I = -1
+He = 0
+Ne = 0
+Ar = 0
+Kr = 0
+Xe = 0
+
+[sets.m22i]               # two radial functions per s', p', d' shell from the multipole probes + s', p' from the interior probes
+probes = ["dipole", "quadrupole", "breathing"]
+radial = { default = { s = 2, p = 2, d = 2 } }
+extra_probes = ["coulomb", "ifield", "igradient"]
+extra_radial = { default = { s = 1, p = 1 } }

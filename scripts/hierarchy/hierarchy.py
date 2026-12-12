@@ -24,6 +24,12 @@ import numpy as np
 import scipy.linalg as sla
 from scipy.optimize import minimize
 from pyscf import ao2mo, dft, gto, scf
+
+try:
+    from rsfff.qcgen import hier_engine as _he
+except ImportError:                     # run from a checkout without rsfff installed
+    sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]))
+    from src.qcgen import hier_engine as _he
 from pyscf.data import radii
 from pyscf.lo import iao, orth
 
@@ -138,149 +144,16 @@ def nlc_energy(mol, cfg, D):
     return out[0] - out[1]
 
 
-class Engine:
-    """Fock builds and response kernels on one molecule (fragment or cluster)."""
+class Engine(_he.Engine):
+    """Fock builds and response kernels on one molecule (fragment or cluster): rsfff.qcgen.hier_engine.Engine with the
+    method block of a hierarchy config (backend, density fitting, grids, VV10 from [method])."""
 
     def __init__(self, mol, cfg):
-        self.mol, self.cfg = mol, cfg
-        self.mf = make_mf(mol, cfg)
-        self.S = self.mf.get_ovlp()
-        self.h = self.mf.get_hcore()
-        self.is_dft = hasattr(self.mf, "xc")
-        if self.is_dft:
-            self.omega, self.alpha, self.hyb = self.mf._numint.rsh_and_hybrid_coeff(self.mf.xc, spin=0)
-            if self.mf.grids.coords is None:
-                self.mf.grids.build()
-        else:
-            self.omega, self.alpha, self.hyb = 0.0, 1.0, 1.0
-        self.nbuild = 0
-
-    def fock(self, D):
-        veff = self.mf.get_veff(self.mol, D)
-        self.nbuild += 1
-        return self.h + veff, self.mf.energy_tot(D, self.h, veff)
-
-    def _chunks(self, dms, n=24):
-        dms = np.asarray(dms)
-        if dms.ndim == 2:
-            dms = dms[None]
-        for i in range(0, len(dms), n):
-            yield dms[i:i + n]
-
-    def j(self, dms):
-        out = [np.asarray(self.mf.get_j(self.mol, c, hermi=1)).reshape(c.shape) for c in self._chunks(dms)]
-        self.nbuild += sum(len(o) for o in out)
-        return np.concatenate(out)
-
-    def kx(self, dms):
-        """Exact-exchange operator of the functional, K_eff (HF: K)."""
-        out = []
-        for c in self._chunks(dms):
-            vk = np.zeros_like(c)
-            if abs(self.hyb) > 1e-12:
-                vk += self.hyb * np.asarray(self.mf.get_k(self.mol, c, hermi=1)).reshape(c.shape)
-            if abs(self.omega) > 1e-12 and abs(self.alpha - self.hyb) > 1e-12:
-                vk += (self.alpha - self.hyb) * np.asarray(
-                    self.mf.get_k(self.mol, c, hermi=1, omega=self.omega)).reshape(c.shape)
-            out.append(vk)
-        return np.concatenate(out)
-
-    def resp_jk(self, dms):
-        dms = np.asarray(dms)
-        if dms.ndim == 2:
-            dms = dms[None]
-        return self.j(dms) - 0.5 * self.kx(dms)
-
-    def resp_full(self, C_orth):
-        """J - K_eff/2 + f_xc at the density of the orthonormal occupied orbitals C_orth."""
-        if not self.is_dft:
-            return self.resp_jk
-        mo_occ = 2.0 * np.ones(C_orth.shape[1])
-        vind = self.mf.gen_response(mo_coeff=C_orth, mo_occ=mo_occ, hermi=1)
-
-        def f(dms):
-            dms = np.asarray(dms)
-            if dms.ndim == 2:
-                dms = dms[None]
-            out = [np.asarray(vind(c)).reshape(c.shape) for c in self._chunks(dms)]
-            self.nbuild += len(dms)
-            return np.concatenate(out)
-        return f
-
-    def xc_potential(self, D):
-        if not self.is_dft:
-            return np.zeros_like(D)
-        _, _, vxc = self.mf._numint.nr_rks(self.mol, self.mf.grids, self.mf.xc, D)
-        return vxc
+        super().__init__(mol, cfg["method"])
+        self.cfg = cfg
 
 
-# ----------------------------------------------------------------------------------------------------------
-# rotation space: energy, gradient, Hessian
-# ----------------------------------------------------------------------------------------------------------
-class Space:
-    """Occupied orbitals C0 (nao, nocc), target functions T (nao, nt), allowed rotations mask (nt, nocc)."""
-
-    def __init__(self, eng, C0, T, mask):
-        self.eng, self.C0, self.T, self.mask = eng, C0, T, mask
-        self.n = int(mask.sum())
-        self.tidx, self.oidx = np.nonzero(mask)
-
-    def mat(self, v):
-        M = np.zeros(self.mask.shape)
-        M[self.mask] = v
-        return M
-
-    def state(self, theta=None):
-        S = self.eng.S
-        C = self.C0 if theta is None else self.C0 + self.T @ self.mat(theta)
-        sinv = np.linalg.inv(C.T @ S @ C)
-        P = C @ sinv @ C.T
-        return dict(C=C, sinv=sinv, P=P, D=2 * P)
-
-    def gradient(self, st, F):
-        S = self.eng.S
-        FCs = F @ st["C"] @ st["sinv"]
-        Gc = 4.0 * (FCs - S @ st["P"] @ FCs)
-        return (self.T.T @ Gc)[self.mask]
-
-    def energy_gradient(self, theta=None):
-        st = self.state(theta)
-        F, E = self.eng.fock(st["D"])
-        st["F"] = F
-        return E, self.gradient(st, F), st
-
-    def hess_vec(self, st, V, resp):
-        """K V for the columns of V (n, nvec), at the state st (which must carry F)."""
-        S, T = self.eng.S, self.T
-        C, sinv, P, F = st["C"], st["sinv"], st["P"], st["F"]
-        FCs = F @ C @ sinv
-        Csi = C @ sinv
-        out = np.zeros_like(V)
-        nchunk = 24
-        for i0 in range(0, V.shape[1], nchunk):
-            vs = V[:, i0:i0 + nchunk].T
-            dC = np.array([T @ self.mat(v) for v in vs])                     # (k, nao, nocc)
-            A = np.einsum("kmi,ni->kmn", dC @ sinv, C)                       # dC sinv C^T
-            QA = A - np.einsum("mn,knl->kml", P @ S, A)
-            dP = QA + QA.transpose(0, 2, 1)
-            dF = resp(2.0 * dP)
-            dsig = np.einsum("kmi,mj->kij", dC, S @ C)
-            dsig = dsig + dsig.transpose(0, 2, 1)
-            X = (-np.einsum("mn,knl->kml", S, dP) @ FCs
-                 + self._qt(dF @ Csi, S, P)
-                 + self._qt(np.einsum("mn,kni->kmi", F, dC) @ sinv, S, P)
-                 - self._qt(np.einsum("mi,kij->kmj", FCs, dsig) @ sinv, S, P))
-            dG = 4.0 * np.einsum("mt,kmi->kti", T, X)
-            out[:, i0:i0 + nchunk] = dG[:, self.mask].T
-        return out
-
-    @staticmethod
-    def _qt(X, S, P):
-        return X - np.einsum("mn,kni->kmi", S @ P, X)
-
-    def hessian(self, st, resp):
-        K = self.hess_vec(st, np.eye(self.n), resp)
-        return 0.5 * (K + K.T), float(np.abs(K - K.T).max())
+Space = _he.Space
 
 
 def sym_inv_sqrt(M, tol):
@@ -548,18 +421,18 @@ def prepare_fragment(k, spec, atoms, cfg, log):
     fr.mol = make_mol([atoms[i] for i in fr.atoms], set(range(len(fr.atoms))), fr.charge, cfg)
     assert fr.mol.nelectron % 2 == 0, "closed-shell fragments only"
     eng = fr.eng = Engine(fr.mol, cfg)
-    mf = eng.mf
-    mf.kernel()
-    assert mf.converged, f"fragment {k} SCF not converged"
-    fr.e_tot = float(mf.e_tot)
+    res = eng.scf()
+    assert res["converged"], f"fragment {k} SCF not converged"
+    fr.e_tot = res["e_tot"]
     S = eng.S
     nocc = fr.mol.nelectron // 2
     ncore = int(spec.get("ncore", n_core_orbitals(fr.mol, nocc, cfg["site"]["valence"])))
-    C = mf.mo_coeff
+    C = res["mo_coeff"]
     fr.C_occ, fr.C_core, fr.C_val, Cvir = C[:, :nocc], C[:, :ncore], C[:, ncore:nocc], C[:, nocc:]
     fr.nocc, fr.ncore, fr.nval = nocc, ncore, nocc - ncore
     fr.D = 2 * fr.C_occ @ fr.C_occ.T
-    fr.F = mf.get_fock()
+    fr.F = res["fock"]
+    fr.e_nlc, fr.v_nlc = eng.vnlc(fr.D)                 # VV10 energy and potential of the free fragment (0 when off)
     name = "".join(fr.mol.atom_symbol(i) for i in range(fr.mol.natm))
     log(f"  fragment {k} [{name}, charge {fr.charge:+d}]: E = {fr.e_tot:.8f}  nao {fr.mol.nao}  core {ncore}  "
         f"valence {fr.nval}  virtual {Cvir.shape[1]}")
@@ -649,7 +522,12 @@ def prepare_fragment(k, spec, atoms, cfg, log):
     sp = on_site_space(fr.T)
     st = sp.state()
     st["F"] = fr.F
-    fr.K, asym = sp.hessian(st, resp)
+    if eng.do_nlc and cfg["levels"]["kernel"] == "full":
+        # the VV10 part of the on-site stiffness at the same orbitals and in the same site space (one set of builds)
+        fr.K, fr.K_nlc, asym = sp.hessian_parts(st, eng.resp(fr.C_occ, "full", parts=True), fr.v_nlc)
+    else:
+        fr.K, asym = sp.hessian(st, resp)
+        fr.K_nlc = np.zeros_like(fr.K)
     fr.g0 = sp.gradient(st, fr.F)
     d = probe_grad(fr.T, rdip)
     fr.dip = d / 4.0
@@ -662,6 +540,10 @@ def prepare_fragment(k, spec, atoms, cfg, log):
     fr.Pi = fr.G.T @ KinvG
     fr.Pi_inv = pinv_sym(fr.Pi)
     fr.Bm = KinvG @ fr.Pi_inv                                   # theta = Bm m, m the induced moments
+    # without VV10 (same orbitals, same modes Bm): the on-site stiffness of the moments is Bm^T K Bm = Pi_inv, so
+    # its VV10 part is Bm^T K_nlc Bm
+    fr.Pi_inv_nlc = fr.Bm.T @ fr.K_nlc @ fr.Bm
+    fr.alpha_novv10 = d.T @ np.linalg.solve(fr.K - fr.K_nlc, d)
     fr.nmode = fr.Bm.shape[1]
     kmin = np.linalg.eigvalsh(fr.K).min()
     log(f"    site space: {V.shape[1]} valence virtual + {X.shape[1]} response functions, {sp.n} rotations; "

@@ -72,6 +72,7 @@ def one_species(sym, charge, cfg, sets, out, log, mode_sets=None):
         w_dip = float(np.sqrt(np.mean([ks[i, i] / ms[i, i] for i in dip]))) if dip else float("nan")
         w_quad = float(np.sqrt(np.mean([ks[i, i] / ms[i, i] for i in quad]))) if quad else float("nan")
         row["sets"][name] = dict(
+            alpha_novv10=float(np.trace(fr.alpha_novv10) / 3), energy_vv10=float(fr.e_nlc),
             n_response=int(sum(k == "resp" for k in fr.tkind)), n_acceptor=int(sum(k == "vv" for k in fr.tkind)),
             rotations=int(fr.K.shape[0]), n_modes=int(fr.nmode), alpha=float(np.trace(fr.alpha) / 3),
             alpha_retained=float(np.trace(fr.alpha) / np.trace(fv.alpha)), moments=m, C6=float(fr.C6),
@@ -88,6 +89,7 @@ def one_species(sym, charge, cfg, sets, out, log, mode_sets=None):
             density=fr.D, fock=fr.F, K=fr.K, AmB=fr.AmB, G=fr.G, Pi=fr.Pi, Bm=fr.Bm, Bz=fr.Bz,
             mode_label=np.array(["/".join(map(str, l_)) for l_ in fr.mode_labels]), alpha=fr.alpha,
             ecp=cfg["method"]["ecp"], n_valence=fr.nval, Pi_inv=fr.Pi_inv,
+            energy_vv10=fr.e_nlc, K_vv10=fr.K_nlc, Pi_inv_vv10=fr.Pi_inv_nlc, alpha_novv10=fr.alpha_novv10,
             alpha_iw_grid=fr.alpha_iw[0], alpha_iw=fr.alpha_iw[1], spectrum_w2=fr.w2, C6=fr.C6,
             mode_density=np.array([2 * (fr.T @ fr.Bm[:, m_].reshape(fr.nt, fr.nval) @ fr.C_val.T) for m_ in range(fr.nmode)]))
     row["seconds"] = time.time() - t0
