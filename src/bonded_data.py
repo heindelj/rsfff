@@ -112,13 +112,15 @@ def read_frames(path):
         info = {m.group(1): (m.group(2) if m.group(2) is not None else m.group(3))
                 for m in re.finditer(r'([A-Za-z_]\w*)=(?:"([^"]*)"|(\S+))', head)}
         cols = info.pop("Properties", "species:S:1:pos:R:3").split(":")
-        off = 0
+        off, at = 0, {}
         for name, _, w in zip(cols[0::3], cols[1::3], cols[2::3]):
-            if name == "pos":
-                break
+            at[name] = off
             off += int(w)
         rows = [ln.split() for ln in lines[i + 2:i + 2 + n]]
-        out.append({"sym": [r[0] for r in rows], "pos": np.array([[float(x) for x in r[off:off + 3]] for r in rows]), "info": info})
+        fr = {"sym": [r[0] for r in rows], "pos": np.array([[float(x) for x in r[at["pos"]:at["pos"] + 3]] for r in rows]), "info": info}
+        if "forces" in at:
+            fr["forces"] = np.array([[float(x) for x in r[at["forces"]:at["forces"] + 3]] for r in rows])
+        out.append(fr)
         i += 2 + n
     return out
 
@@ -350,9 +352,20 @@ def numerical_hessian(level, sym, pos_ang, charge, mult, step=0.005, dm0=None):
     return 0.5 * (h + h.T)
 
 
+FIELD_LABELS = ("polarizability", "dipole_quadrupole_polarizability", "dipole_derivatives")
+GRADIENT_LABELS = ("quadrupole_polarizability", "quadrupole_derivatives")
+
+
 def label_frame(level, sym, pos_ang, charge, mult, fields=True, raman=False, field_gradient=False, hessian=False,
-                esp=False, f=0.002, g=0.002):
-    """Every requested label of one geometry: {key: array} (atomic units)."""
+                esp=False, f=0.002, g=0.002, have=()):
+    """Every requested label of one geometry: {key: array} (atomic units). ``have``: labels the frame already
+    carries; a group of finite-field labels all of whose keys are in it is not computed again (with ``raman`` and
+    the field labels present, that is the 12 extra SCFs of dalpha/dR alone)."""
+    have = set(have)
+    fields = fields and not set(FIELD_LABELS) <= have
+    raman = raman and "polarizability_derivatives" not in have
+    field_gradient = field_gradient and not set(GRADIENT_LABELS) <= have
+    hessian = hessian and "hessian" not in have
     n = len(sym)
     mol = level.mol(sym, pos_ang, charge, mult)
     s0 = State(level, mol)
@@ -519,7 +532,7 @@ def _pick_gpu(queue):
 
 
 def _label_one(job):
-    idx, sym, pos, charge, mult, part, level_kw, flags = job
+    idx, sym, pos, charge, mult, part, level_kw, flags = job      # flags may carry have=: see label_frame
     if part.exists():
         return idx, 0.0
     t0 = time.time()
@@ -530,13 +543,16 @@ def _label_one(job):
     return idx, time.time() - t0
 
 
-def label_file(geoms, out, level_kw, flags, workers=1, threads=None, method="", gpus=1):
+def label_file(geoms, out, level_kw, flags, workers=1, threads=None, method="", gpus=1, augment=False):
+    """Label every frame of ``geoms``. ``augment``: the frames already carry labels (a labelled extxyz); compute
+    only the requested groups they lack and keep the rest of each frame (its forces and info) as it is."""
     frames = read_frames(geoms)
     out = Path(out)
     parts = Path(str(out) + ".parts")
     parts.mkdir(parents=True, exist_ok=True)
     threads = threads or max(1, (os.cpu_count() or 1) // max(workers, 1))
-    jobs = [(i, fr["sym"], fr["pos"], *frame_meta(fr)[:2], parts / f"frame_{i:06d}.npz", {**level_kw, "threads": threads}, flags)
+    jobs = [(i, fr["sym"], fr["pos"], *frame_meta(fr)[:2], parts / f"frame_{i:06d}.npz", {**level_kw, "threads": threads},
+             {**flags, "have": tuple(fr["info"])} if augment else flags)
             for i, fr in enumerate(frames)]
     todo = sum(not j[5].exists() for j in jobs)
     print(f"{geoms}: {len(frames)} frames, {todo} to compute, {workers} at a time with {threads} threads each", flush=True)
@@ -563,17 +579,23 @@ def label_file(geoms, out, level_kw, flags, workers=1, threads=None, method="", 
         lab = dict(np.load(parts / f"frame_{i:06d}.npz"))
         charge, mult, bonds = frame_meta(fr)
         extra = {"config_type": fr["info"].get("config_type", "sample"), "frame": str(i), "method": method}
-        records.append(_record(fr["sym"], fr["pos"], charge, mult, bonds, lab, extra))
+        rec = _record(fr["sym"], fr["pos"], charge, mult, bonds, lab, extra)
+        if augment:
+            new = {k: v for k, v in rec["info"].items() if k not in fr["info"]}
+            rec["info"] = {**fr["info"], **new}
+            if fr.get("forces") is not None:
+                rec["forces"] = fr["forces"]
+        records.append(rec)
         for k in ("esp_points", "esp", "esp_response"):
             if k in lab:
                 esp[f"{k.replace('esp_points', 'points')}_{i}"] = lab[k]
     write_frames(out, records)
     if esp:
         np.savez(Path(str(out).rsplit(".", 1)[0] + ".esp.npz"), **esp)
-    checks = [r["info"]["dipole_derivatives_check"] for r in records if "dipole_derivatives_check" in r["info"]]
+    checks = [float(r["info"]["dipole_derivatives_check"]) for r in records if "dipole_derivatives_check" in r["info"]]
     if checks:
         print(f"  analytic against finite-field dipole derivatives: largest difference {max(checks):.1e} e over {len(checks)} frames")
-    unbound = [r["info"]["frame"] for r in records if r["info"]["homo"] > 0]
+    unbound = [r["info"]["frame"] for r in records if float(r["info"]["homo"]) > 0]
     if unbound:
         print(f"  warning: {len(unbound)} frames have a positive HOMO energy (an unbound electron): frames {' '.join(unbound[:20])}")
     print(f"wrote {out} ({len(records)} frames)" + (" and its .esp.npz" if esp else ""), flush=True)
@@ -676,6 +698,9 @@ def main(argv=None):
     p.add_argument("geometries")
     p.add_argument("--out", required=True)
     p.add_argument("--workers", type=int, default=1)
+    p.add_argument("--augment", action="store_true",
+                   help="the geometries are labelled frames: compute only the requested groups they lack (e.g. --raman "
+                        "on frames that have the field labels: dalpha/dR alone) and keep the rest")
     common(p)
     p = sub.add_parser("all")
     p.add_argument("--species", nargs="+", required=True)
@@ -702,7 +727,7 @@ def main(argv=None):
         for name in a.species:
             reference(name, kw, a.out, flags, method=method)
     elif a.stage == "label":
-        label_file(a.geometries, a.out, level_kw, flags, a.workers, a.threads, method, a.gpus)
+        label_file(a.geometries, a.out, level_kw, flags, a.workers, a.threads, method, a.gpus, a.augment)
     else:
         for name in a.species:
             ref = reference(name, {**level_kw, "threads": a.threads}, a.out, flags, method=method)

@@ -4,8 +4,10 @@ A frame gives species, positions (Angstrom), ``energy`` (Hartree), ``forces`` (H
 ``bonds="i j i j ..."`` (0-based pairs), ``charge`` and ``multiplicity``, and the electrical labels ``dipole`` (3),
 ``quadrupole`` (9: the primitive second moment sum q r r, trace included) and ``polarizability`` (9), all in atomic
 units about the file's coordinate origin. Derivative labels, per bohr (the layouts of ``scripts/bonded_data.py``):
-``dipole_derivatives`` (N*3*3, [atom, i, k] = d mu_k / d R_ai), ``polarizability_derivatives`` (N*3*9) and ``hessian``
-((3N)^2). ``config_type`` is kept as ``Molecule.config`` (the trainer holds frames out by its prefix). Without ``bonds`` the topology is the rule of
+``dipole_derivatives`` (N*3*3, [atom, i, k] = d mu_k / d R_ai), ``polarizability_derivatives`` (N*3*9),
+``quadrupole_derivatives`` (N*3*9, [atom, i, ab] = d M2_ab / d R_ai) and ``hessian`` ((3N)^2). Higher responses:
+``dipole_quadrupole_polarizability`` (27, [a, b, c] = d M2_ab / d F_c) and ``quadrupole_polarizability`` (81,
+[ab, cd] = d M2_ab / d G_cd, G symmetric). ``config_type`` is kept as ``Molecule.config`` (the trainer holds frames out by its prefix). Without ``bonds`` the topology is the rule of
 the film model's legacy path, accepted only for a molecule with at most one heavy atom: every H is bonded to it.
 The topology is never taken from distances.
 """
@@ -47,6 +49,9 @@ class Molecule:
     polarizability: np.ndarray | None = None  # (3, 3) bohr^3
     dipole_derivatives: np.ndarray | None = None          # (n, 3, 3) e, [atom, i, k]
     polarizability_derivatives: np.ndarray | None = None  # (n, 3, 9) bohr^2, [atom, i, jk]
+    quadrupole_derivatives: np.ndarray | None = None      # (n, 3, 9) e bohr, [atom, i, ab]
+    dipole_quadrupole_polarizability: np.ndarray | None = None   # (3, 3, 3) bohr^4, [a, b, c] = d M2_ab / d F_c
+    quadrupole_polarizability: np.ndarray | None = None          # (9, 9) bohr^5, [ab, cd] = d M2_ab / d G_cd
     hessian: np.ndarray | None = None                     # (3n, 3n) Hartree / bohr^2
     config: str = ""
 
@@ -94,6 +99,9 @@ def read_extxyz(path, name: str | None = None) -> list[Molecule]:
             dipole=arr("dipole", (3,)), second_moment=arr("quadrupole", (3, 3)), polarizability=arr("polarizability", (3, 3)),
             dipole_derivatives=arr("dipole_derivatives", (n, 3, 3)),
             polarizability_derivatives=arr("polarizability_derivatives", (n, 3, 9)),
+            quadrupole_derivatives=arr("quadrupole_derivatives", (n, 3, 9)),
+            dipole_quadrupole_polarizability=arr("dipole_quadrupole_polarizability", (3, 3, 3)),
+            quadrupole_polarizability=arr("quadrupole_polarizability", (9, 9)),
             hessian=arr("hessian", (3 * n, 3 * n)), config=val("config_type") or ""))
         i += 2 + n
     return out
@@ -151,9 +159,12 @@ class Batch:
     dipole: torch.Tensor | None = None             # (M, 3)
     second_moment: torch.Tensor | None = None      # (M, 3, 3)
     polarizability: torch.Tensor | None = None     # (M, 3, 3)
+    dipole_quadrupole_polarizability: torch.Tensor | None = None   # (M, 3, 3, 3) [a, b, c] = d M2_ab / d F_c
+    quadrupole_polarizability: torch.Tensor | None = None          # (M, 9, 9)    [ab, cd] = d M2_ab / d G_cd
     # derivative labels per bohr: per-atom rows (NaN where the molecule has none), Hessians one per molecule
     dipole_derivatives: torch.Tensor | None = None             # (N, 3, 3)  [atom, i, k]
     polarizability_derivatives: torch.Tensor | None = None     # (N, 3, 9)  [atom, i, jk]
+    quadrupole_derivatives: torch.Tensor | None = None         # (N, 3, 9)  [atom, i, ab]
     hessians: tuple | None = None                              # M entries: (3n, 3n) tensor or None
     configs: tuple = ()
 
@@ -203,8 +214,10 @@ def collate(mols, dtype=torch.float64) -> Batch:
         **{k: (torch.cat([torch.full((len(m.z),) + shape, float("nan"), dtype=dtype) if getattr(m, k) is None
                           else torch.as_tensor(getattr(m, k), dtype=dtype) for m in mols])
                if any(getattr(m, k) is not None for m in mols) else None)
-           for k, shape in (("dipole_derivatives", (3, 3)), ("polarizability_derivatives", (3, 9)))},
+           for k, shape in (("dipole_derivatives", (3, 3)), ("polarizability_derivatives", (3, 9)),
+                            ("quadrupole_derivatives", (3, 9)))},
         **{k: (torch.stack([torch.full(shape, float("nan"), dtype=dtype) if getattr(m, k) is None
                             else torch.as_tensor(getattr(m, k), dtype=dtype) for m in mols])
                if any(getattr(m, k) is not None for m in mols) else None)
-           for k, shape in (("dipole", (3,)), ("second_moment", (3, 3)), ("polarizability", (3, 3)))})
+           for k, shape in (("dipole", (3,)), ("second_moment", (3, 3)), ("polarizability", (3, 3)),
+                            ("dipole_quadrupole_polarizability", (3, 3, 3)), ("quadrupole_polarizability", (9, 9)))})

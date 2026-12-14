@@ -60,7 +60,8 @@ DEFAULTS = {
     "levels": {"kernel": "jk",          # response kernel in K for DFT: jk (Coulomb + exact exchange) | full
                "level0": True, "level1": True, "level2": True, "dispersion": True, "counterpoise": False,
                "vv10": False,           # also evaluate the functional's VV10 energy at the frozen and SCF densities
-               "gtol": 1e-7},
+               "gtol": 1e-7,
+               "redundancy_tol": 1e-2},  # drop rotation combinations whose first-order metric is below this (levels 3, 4)
     "output": {"prefix": "hierarchy", "save_hessian": True, "save_site_matrices": True},
 }
 
@@ -181,6 +182,35 @@ def solve_psd(K, g):
     except np.linalg.LinAlgError:
         x = -pinv_sym(K) @ g
     return x, 0.5 * float(g @ x)
+
+
+def solve_nonredundant(K, g, G, B=None, tol=1e-2):
+    """-K^-1 g in the span of the columns of B (default: all rotations), after dropping the near-redundant directions.
+
+    G is the first-order metric of the rotations, <dC_i|Q^T S Q|dC_j> with the occupied overlap: a combination of
+    rotations with a small G barely changes the occupied space. Once the occupied space is projected out, the targets
+    of different fragments are nearly linearly dependent at contact (an ion and its neighbour: G eigenvalues of
+    1e-3), and there K is near-singular or slightly negative while g is not zero along it, so a plain solve diverges
+    (thousands of kJ/mol). The directions with G eigenvalue below tol are dropped, as in canonical orthogonalization.
+    The threshold is relative to the length in rotation coordinates: the columns of B (the modes are not unit
+    vectors, and some combinations of them vanish, e.g. a fragment's total charge) are first made orthonormal.
+    Returns the rotations, the energy and the number of directions dropped (null combinations of B not counted).
+    """
+    L = None
+    if B is not None:
+        K, g, G = B.T @ K @ B, B.T @ g, B.T @ G @ B
+        wn, vn = np.linalg.eigh(B.T @ B)
+        kn = wn > 1e-10 * wn.max()
+        L = vn[:, kn] / np.sqrt(wn[kn])
+        G = L.T @ G @ L
+    w, v = np.linalg.eigh(0.5 * (G + G.T))
+    keep = w > tol
+    X = v[:, keep] / np.sqrt(w[keep])
+    if L is not None:
+        X = L @ X
+    y, e = solve_psd(X.T @ K @ X, X.T @ g)
+    x = X @ y
+    return (x if B is None else B @ x), e, int((~keep).sum())
 
 
 # ----------------------------------------------------------------------------------------------------------
@@ -758,18 +788,28 @@ def run(cfg, check=False, out=sys.stdout):
                 f"(|K v| {np.abs(Kfd @ v).max():.2e})")
 
     # ---- level 3 -----------------------------------------------------------------------------------------
+    # first-order metric of the rotations (see solve_nonredundant)
+    sinv0 = np.linalg.inv(C0.T @ S @ C0)
+    QT = Tall - C0 @ (sinv0 @ (C0.T @ S @ Tall))
+    Gmet = (QT.T @ S @ QT)[np.ix_(sp.tidx, sp.tidx)] * sinv0[np.ix_(sp.oidx, sp.oidx)]
+    rtol = lv["redundancy_tol"]
+    gmin = float(np.linalg.eigvalsh(Gmet).min())
     spaces = {"pol": rcls == 0, "pol+sr": rcls <= 1, "pol+fr": (rcls == 0) | (rcls == 2), "all": rcls >= 0}
     spaces = {k_: np.nonzero(v_)[0] for k_, v_ in spaces.items()}
-    theta3, e3 = {}, {}
+    theta3, e3, dropped = {}, {}, {}
     for name, idx in spaces.items():
-        x, e = solve_psd(K[np.ix_(idx, idx)], g[idx])
+        x, e, dropped[name] = solve_nonredundant(K[np.ix_(idx, idx)], g[idx], Gmet[np.ix_(idx, idx)], tol=rtol)
         th = np.zeros(sp.n)
         th[idx] = x
         theta3[name], e3[name] = th, e
+    log(f"level 3: metric min eigenvalue {gmin:.2e}; near-redundant directions dropped "
+        f"(tol {rtol:g}): " + ", ".join(f"{k_} {v_}" for k_, v_ in dropped.items()))
     E["level3_pol"] = e3["pol"]
     E["level3_ct_short_range"] = e3["pol+sr"] - e3["pol"]
     E["level3_ct_frontier"] = e3["pol+fr"] - e3["pol"]
     E["level3_all"] = e3["all"]
+    res["ledger"].update({f"level3_redundant_dropped_{k_}": v_ for k_, v_ in dropped.items()})
+    res["ledger"]["rotation_metric_min_eig"] = gmin
     log(f"level 3: pol {e3['pol'] * KJ:9.3f}   +short-range CT {E['level3_ct_short_range'] * KJ:8.3f}   "
         f"+frontier CT {E['level3_ct_frontier'] * KJ:8.3f}   all {e3['all'] * KJ:9.3f} kJ/mol")
     e_at3 = {n_: sp.energy_gradient(theta3[n_])[0] - E_frz_tot for n_ in ("pol", "all")}
@@ -880,8 +920,9 @@ def run(cfg, check=False, out=sys.stdout):
         Pc = np.zeros((sp.n, nm_tot + len(ict)))
         Pc[:, :nm_tot] = Pm
         Pc[ict, nm_tot + np.arange(len(ict))] = 1.0
-        _, e4c = solve_psd(Pc.T @ K @ Pc + 1e-12 * np.eye(Pc.shape[1]), Pc.T @ g)
+        _, e4c, nd4 = solve_nonredundant(K, g, Gmet, B=Pc, tol=rtol)
         E["level4_all"] = e4c
+        res["ledger"]["level4_all_redundant_dropped"] = nd4
     log(f"level 4: pol {e4 * KJ:9.3f} kJ/mol with {nm_tot} modes; loss from the residual gradient "
         f"{E['level4_loss_from_residual'] * KJ:.3f}" + (f"; with CT rotations {E['level4_all'] * KJ:9.3f}" if len(ict) else ""))
     # classical reference for the dipole drive: electric field of the neighbours' frozen charge distributions

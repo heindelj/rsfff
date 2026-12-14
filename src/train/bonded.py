@@ -9,11 +9,14 @@ The model tables ``[terms]``, ``[tables]``, ``[encoder]`` are :class:`rsfff.ff.b
               holdout (frames whose ``config_type`` starts with this, e.g. "scan", are neither trained on nor used
               for validation: they are the test set), reference (optimized structures with ``frequencies=``: a
               check, never fitted), root (default: the working directory; relative paths, tables.init included)
-    [loss]    energy, forces, dipole, quadrupole, polarizability, dipole_derivatives, polarizability_derivatives,
+    [loss]    energy, forces, dipole, quadrupole, polarizability, dipole_quadrupole_polarizability,
+              quadrupole_polarizability, dipole_derivatives, polarizability_derivatives, quadrupole_derivatives,
               hessian (weights); the residual scales sigma_energy [kcal/mol], sigma_force [kcal/mol/A],
               sigma_dipole [e bohr], sigma_quadrupole [e bohr^2], sigma_polarizability [bohr^3],
-              sigma_dipole_derivatives [e], sigma_polarizability_derivatives [bohr^2], sigma_hessian [Ha/bohr^2];
-              probes (random projections per step for the polarizability derivatives and the Hessian)
+              sigma_dipole_quadrupole_polarizability [bohr^4], sigma_quadrupole_polarizability [bohr^5],
+              sigma_dipole_derivatives [e], sigma_polarizability_derivatives [bohr^2],
+              sigma_quadrupole_derivatives [e bohr], sigma_hessian [Ha/bohr^2]; probes (random projections per
+              step for the polarizability and quadrupole derivatives and the Hessian)
     [train]   out, epochs, batch, lr, table_lr (learning rate of the bonded tables and reference energies; the
               electrical tables, which have no fit to start from, use lr), bonded_prefit (first fit the bonded
               tables and reference energies alone, i.e. the constant-parameter model, to energies and forces by
@@ -24,7 +27,10 @@ The model tables ``[terms]``, ``[tables]``, ``[encoder]`` are :class:`rsfff.ff.b
 
 Loss: sum over quantities of weight mean((residual / sigma)^2); energies per molecule; an electrical quantity counts
 the molecules of the batch that carry its label (frames without one are skipped for it) and is used only when the
-model has an electrical head. Moments are about the files' coordinate origin. The derivative labels are fitted as
+model has an electrical head. Moments are about the files' coordinate origin. The two higher polarizabilities are
+compared with their second-moment indices projected onto traceless matrices (an external potential is harmonic: the
+trace of G does nothing, and the trace of M2 meets nothing), d M2 / d F against the model's P[M2, F] block and
+d M2 / d G against its quadrupole polarizability. The derivative labels are fitted as
 derivatives of the model's own outputs with respect to the positions: the dipole derivatives in full (three backward
 passes), the polarizability derivatives and the Hessian through ``probes`` random projections per step (a random
 symmetric 3 x 3 contraction; a Hessian-vector product). The reports use fixed projections.
@@ -47,6 +53,7 @@ import numpy as np
 import torch
 
 from ..ff.bonded import BondedConfig, BondedModel, atom_types_of, collate, read_extxyz
+from ..ff.bonded.response import traceless_projector
 from ..ff.units import BOHR_ANG
 
 KCAL = 627.509474
@@ -60,7 +67,10 @@ DEFAULTS = {
              "sigma_energy": 0.1, "sigma_force": 1.0, "sigma_dipole": 0.005, "sigma_quadrupole": 0.02,
              "sigma_polarizability": 0.05, "dipole_derivatives": 1.0, "polarizability_derivatives": 1.0,
              "hessian": 1.0, "sigma_dipole_derivatives": 0.01, "sigma_polarizability_derivatives": 0.05,
-             "sigma_hessian": 0.005, "probes": 2},
+             "sigma_hessian": 0.005, "probes": 2,
+             "dipole_quadrupole_polarizability": 1.0, "quadrupole_polarizability": 1.0, "quadrupole_derivatives": 1.0,
+             "sigma_dipole_quadrupole_polarizability": 0.05, "sigma_quadrupole_polarizability": 0.1,
+             "sigma_quadrupole_derivatives": 0.02},
     "train": {"out": "runs/bonded", "epochs": 300, "batch": 64, "lr": 2e-3, "table_lr": 2e-4, "bonded_prefit": True, "table_prefit": True, "seed": 0,
               "log_every": 10, "constant_only": False},
 }
@@ -97,11 +107,26 @@ def load_config(path, overrides=()):
 
 
 UNITS = (("dipole", "e bohr"), ("quadrupole", "e bohr^2"), ("polarizability", "bohr^3"), ("dipole_derivatives", "e"),
-         ("polarizability_derivatives", "bohr^2 (projected)"), ("hessian", "Ha/bohr^2 (projected)"))
-ELECTRICAL = (("dipole", "dipole"), ("quadrupole", "second_moment"), ("polarizability", "polarizability"))
+         ("polarizability_derivatives", "bohr^2 (projected)"), ("quadrupole_derivatives", "e bohr (projected)"),
+         ("dipole_quadrupole_polarizability", "bohr^4 (traceless)"), ("quadrupole_polarizability", "bohr^5 (traceless)"),
+         ("hessian", "Ha/bohr^2 (projected)"))
+ELECTRICAL = (("dipole", "dipole"), ("quadrupole", "second_moment"), ("polarizability", "polarizability"),
+              ("dipole_quadrupole_polarizability", "dipole_quadrupole_polarizability"),
+              ("quadrupole_polarizability", "quadrupole_polarizability"))
 
 
-DERIVATIVE = ("dipole_derivatives", "polarizability_derivatives", "hessian")
+DERIVATIVE = ("dipole_derivatives", "polarizability_derivatives", "quadrupole_derivatives", "hessian")
+
+
+def electrical_pair(sol, b, key, have):
+    """(model, reference) of the per-molecule electrical label ``key`` for the molecules ``have`` (M,) bool."""
+    if key == "dipole_quadrupole_polarizability":                     # d M2_ab / d F_c, [ab, c], traceless in ab
+        t = traceless_projector(sol.P.dtype, sol.P.device)
+        return (t @ sol.P[have, 3:, :3], t @ getattr(b, key)[have].reshape(-1, 9, 3))
+    if key == "quadrupole_polarizability":                            # d M2_ab / d G_cd, traceless in both
+        t = traceless_projector(sol.P.dtype, sol.P.device)
+        return (t @ sol.quadrupole_polarizability[have].reshape(-1, 9, 9) @ t, t @ getattr(b, key)[have] @ t)
+    return getattr(sol, key)[have], getattr(b, key)[have]
 
 
 def _atoms_of(b, have):
@@ -113,7 +138,7 @@ def derivative_residuals(model, b, out, pos, grad, probes, gen, create_graph):
 
     ``out`` and ``grad`` (dE/dpos, with its graph) are the model's outputs at ``pos`` (requires grad). Dipole
     derivatives in full; polarizability derivatives contracted with ``probes`` random symmetric matrices; the
-    Hessian as ``probes`` Hessian-vector products."""
+    Hessian as ``probes`` Hessian-vector products; quadrupole derivatives like the polarizability's."""
     res = {}
     rnd = lambda *shape: torch.randn(*shape, generator=gen, dtype=pos.dtype)
     if model.has_electrical and b.dipole_derivatives is not None:
@@ -130,6 +155,15 @@ def derivative_residuals(model, b, out, pos, grad, probes, gen, create_graph):
             (g,) = torch.autograd.grad((out["polarizability"] * w).sum(), pos, create_graph=create_graph, retain_graph=True)
             parts.append((g * BOHR_ANG - b.polarizability_derivatives @ w.reshape(9))[atoms])
         res["polarizability_derivatives"] = torch.stack(parts, -1)
+    if model.has_electrical and b.quadrupole_derivatives is not None:
+        atoms = _atoms_of(b, b.labelled("quadrupole_derivatives"))
+        parts = []
+        for _ in range(probes):
+            w = rnd(3, 3)
+            w = 0.5 * (w + w.T)
+            (g,) = torch.autograd.grad((out["second_moment"] * w).sum(), pos, create_graph=create_graph, retain_graph=True)
+            parts.append((g * BOHR_ANG - b.quadrupole_derivatives @ w.reshape(9))[atoms])
+        res["quadrupole_derivatives"] = torch.stack(parts, -1)
     if b.hessians is not None:
         have = b.labelled("hessians")
         atoms = _atoms_of(b, have)
@@ -173,10 +207,11 @@ def errors(model, batches, constant=False):
             for label, key in ELECTRICAL:
                 have = b.labelled(key)
                 if bool(have.any()):
-                    d2 = ((getattr(sol, key) - getattr(b, key)) ** 2).reshape(b.n_mol, -1)
-                    for m in torch.nonzero(have).flatten().tolist():
+                    pred, ref = electrical_pair(sol, b, key, have)
+                    d2 = ((pred - ref) ** 2).reshape(pred.shape[0], -1)
+                    for r, m in enumerate(torch.nonzero(have).flatten().tolist()):
                         a = el.setdefault((b.names[m], label), [0.0, 0])
-                        a[0] += float(d2[m].sum())
+                        a[0] += float(d2[r].sum())
                         a[1] += d2.shape[1]
         de, df2 = (e.detach() - b.energy).abs() * KCAL, ((f.detach() - b.forces) ** 2).sum(-1) * (KCAL / BOHR_ANG) ** 2
         for m, name in enumerate(b.names):
@@ -258,7 +293,7 @@ def main(argv=None):
     s_e, s_f = L["sigma_energy"] / KCAL, L["sigma_force"] / KCAL * BOHR_ANG
     const = bool(T["constant_only"])
 
-    sig = {"dipole": L["sigma_dipole"], "quadrupole": L["sigma_quadrupole"], "polarizability": L["sigma_polarizability"]}
+    sig = {label: L[f"sigma_{label}"] for label, _ in ELECTRICAL}
 
     sig_d = {k: L[f"sigma_{k}"] for k in DERIVATIVE}
     train_gen = torch.Generator().manual_seed(int(T["seed"]) + 1)
@@ -274,7 +309,8 @@ def main(argv=None):
             for label, key in ELECTRICAL:
                 have = b.labelled(key)
                 if L[label] > 0 and bool(have.any()):
-                    loss = loss + L[label] * (((out[key][have] - getattr(b, key)[have]) / sig[label]) ** 2).mean()
+                    pred, ref = electrical_pair(out["solution"], b, key, have)
+                    loss = loss + L[label] * (((pred - ref) / sig[label]) ** 2).mean()
         if any(L[k] > 0 for k in DERIVATIVE):
             res = derivative_residuals(model, b, out, pos, g, int(L["probes"]), gen or train_gen, create_graph)
             for label, r in res.items():
@@ -287,7 +323,8 @@ def main(argv=None):
         for label, key in ELECTRICAL:
             have = b.labelled(key)
             if L[label] > 0 and bool(have.any()):
-                term = L[label] * (((out[key][have] - getattr(b, key)[have]) / sig[label]) ** 2).mean()
+                pred, ref = electrical_pair(out["solution"], b, key, have)
+                term = L[label] * (((pred - ref) / sig[label]) ** 2).mean()
                 loss = term if loss is None else loss + term
         return loss
 

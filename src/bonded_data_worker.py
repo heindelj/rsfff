@@ -10,6 +10,8 @@ One stage of :mod:`rsfff.bonded_data` per job, picked by the ``task`` setting:
                (the ``geometries`` input); no electronic structure.
 ``label``      every label of :func:`rsfff.bonded_data.label_frame` for every frame of ``geometries``
                (``fields``, ``field_gradient``, ``raman``, ``hessian``, ``esp``), ``workers`` frames at a time.
+               With ``augment`` the input frames are already labelled: only the groups they lack are computed
+               and the rest of each frame is kept (``raman`` on 0b-style frames: dalpha/dR alone).
 
 Outputs: ``out/data.extxyz`` and ``out/run.log`` (and ``out/esp.npz`` with ``esp``). The report carries the frame
 count, the frames with a positive HOMO and the wall time.
@@ -99,7 +101,8 @@ def run_job(workdir) -> int:
                           float(s.get("bend", 35.0)), int(s.get("points", 13)), int(s.get("seed", 0)))
             else:
                 # resumable: the per-frame parts live beside the output in the workdir
-                bd.label_file(geoms, workdir / "labels.extxyz", level_kw, flags, workers, threads, method, gpus)
+                bd.label_file(geoms, workdir / "labels.extxyz", level_kw, flags, workers, threads, method, gpus,
+                              bool(s.get("augment", False)))
                 shutil.copyfile(workdir / "labels.extxyz", data)
             esp = workdir / "labels.esp.npz"
         if esp.exists():
