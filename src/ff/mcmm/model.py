@@ -7,7 +7,8 @@ term       form
 =========  ==========================================================================================================
 E_frag     the stage-1 bonded model (:class:`rsfff.ff.bonded.BondedModel`): bonded terms + atomic references
 E_elst     the permanent q, mu, Theta of the bonded model's response sector (charges: its zero-field solve), with
-           Slater penetration (site core charge Z and exponent b), every intermolecular pair, no cutoff
+           Slater penetration (site core charge Z and exponent b; learned per type as log-factors on the shell
+           population Z - q and on b), every intermolecular pair, no cutoff
 E_Pauli    film's multipolar Slater Pauli kernel: per atom q_P, mu_P, Theta_P and exponent b_P. q_P and b_P are the
            element priors times the fragment head's bounded factor; mu_P and Theta_P come from the fragment latent
            (zero at start); the environment scales atom i's Pauli multipoles by e^{cap(u_i)}
@@ -209,7 +210,7 @@ class McmmModel(nn.Module):
         e_frag = e_bond + frag.reference_energy(mb)
         rp_b = frag.response_parameters(mb, ef, z)
         sol = response(rp_b, pos / BOHR_ANG, mb.topo.bond_index.t(), mb.mol_idx, mb.topo.bond_frag, M)
-        z_core, b_pen = st.z_core[t], st.b_pen[t]
+        z_core, b_pen = st.penetration(t)
         ci = coupled_inputs(rp_b, sol, mb.topo.bond_index, mb.topo.bond_frag, f2b, z_core, b_pen)
         rp = ci.params
 

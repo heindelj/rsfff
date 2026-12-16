@@ -61,7 +61,7 @@ class SiteTable(nn.Module):
         self.register_buffer("pauli_dip_scale", f([DEFAULT_PAULI_DIPOLE_SCALE[z] for z in el]))
         self.register_buffer("pauli_quad_scale", f([DEFAULT_PAULI_QUAD_SCALE[z] for z in el]))
         self.d_ln = nn.ParameterDict({k: nn.Parameter(torch.zeros(T, dtype=torch.float64))
-                                      for k in ("pauli_q", "pauli_b", "c6", "b_disp")})
+                                      for k in ("pauli_q", "pauli_b", "c6", "b_disp", "n_pen", "b_pen")})
         lut = torch.full((120, 3), -1, dtype=torch.long)
         for t, (z, q) in enumerate(types):
             lut[z, q + 1] = t
@@ -78,6 +78,16 @@ class SiteTable(nn.Module):
         """A per-type constant at atoms of types t, with its learned deviation where it has one."""
         v = getattr(self, name)[t]
         return v * torch.exp(self.d_ln[name][t]) if name in self.d_ln else v
+
+    def penetration(self, t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(Z, b)`` at atoms of types t: the electrostatic core charge and the Slater penetration exponent.
+
+        Learned as log-factors on the shell's electron population n = Z - q and on b, so Z > q always. Neither
+        changes a molecule's multipoles, only the short-range (overlap) part of the electrostatics and of the
+        field that drives the coupled solve.
+        """
+        n = self.populations()[t] * torch.exp(self.d_ln["n_pen"][t])
+        return self.q_site[t] + n, self.value("b_pen", t)
 
     def populations(self) -> torch.Tensor:
         """(T,) electrons in the frozen shells: Z_core - q at the monomer minimum."""
